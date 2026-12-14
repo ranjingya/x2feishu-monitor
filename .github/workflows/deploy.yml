@@ -60,11 +60,11 @@ jobs:
         run: |
           [[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]]
           remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/deploy -p "$PORT" "$USERNAME@$HOST")
-          # 将版本写入服务器的 Compose 文件，重启时沿用该版本。
+          # Pin the image tag in Compose so restarts use the same version.
           sed "s|\${MONITOR_IMAGE}|$MONITOR_IMAGE|" compose.yaml |
             "${remote[@]}" "cd '$DIR' && test -f .env && test -f config.toml && cat > compose.next.yaml"
 
-          # 服务器只在本次拉取期间使用只读凭证。
+          # Use temporary read-only credentials to pull the image from GHCR.
           echo "$TOKEN" | "${remote[@]}" "set -e; cd '$DIR'; GHCR_USER='$GITHUB_ACTOR'" '
             DOCKER_CONFIG=$(mktemp -d)
             export DOCKER_CONFIG
