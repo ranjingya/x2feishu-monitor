@@ -32,8 +32,7 @@ timeout_seconds = 30
 [feishu]
 message_max_length = 19000
 
-# 每个机器人占一行，默认共用 FEISHU_KEYWORD。名称用于关联待发消息。
+# 每行一个 Webhook，末尾保留逗号。注释某一行即可停用该机器人。
 robots = [
-    { name = "杂七杂八", webhook_env = "FEISHU_WEBHOOK_URL" },
-    # { name = "第二个群", webhook_env = "FEISHU_WEBHOOK_SECOND", keyword_env = "FEISHU_KEYWORD_SECOND" },
+    # "https://open.feishu.cn/open-apis/bot/v2/hook/替换为你的机器人标识",
 ]

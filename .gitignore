@@ -19,3 +19,6 @@ data/
 .ruff_cache/
 .idea/
 .vscode/
+
+# 本地机器人凭证
+/config.toml

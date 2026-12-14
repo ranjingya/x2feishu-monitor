@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tomllib
@@ -105,7 +106,7 @@ class Settings:
     ) -> Settings:
         """加载运行配置。
 
-        功能说明：读取普通参数并按环境变量名解析启用机器人的密钥。
+        功能说明：读取本地列表，解析机器人地址、可选关键词和服务密钥。
         参数 path：配置文件位置。
         参数 environ：密钥映射，默认读取进程环境。
         返回值：通过校验的服务配置。
@@ -115,28 +116,7 @@ class Settings:
             data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
             x = data["x"]
             did = data["didcodexreset"]
-            bots = data["feishu"]["robots"]
-            if not isinstance(bots, list):
-                raise ConfigError("feishu.robots 必须是数组")
-            robots = []
-            for bot in bots:
-                if "enabled" in bot and not _flag(bot, "enabled"):
-                    continue
-                name = bot["name"].strip()
-                url = _required(secrets, bot["webhook_env"])
-                if not name or any(r.name == name or r.webhook == url for r in robots):
-                    raise ConfigError("机器人名称不能为空，名称和地址均须唯一")
-                if urlparse(url).scheme != "https" or not urlparse(url).hostname:
-                    raise ConfigError("机器人地址必须为 HTTPS")
-                robots.append(
-                    Robot(
-                        name,
-                        url,
-                        _required(secrets, bot.get("keyword_env", "FEISHU_KEYWORD")),
-                    )
-                )
-            if not robots:
-                raise ConfigError("需要至少一个启用的机器人")
+            robots = _robots(data["feishu"]["robots"], secrets)
             values = {}
             for group, prefix in [
                 ("monitor", ""),
@@ -279,3 +259,50 @@ def _flag(section: dict, key: str) -> bool:
     if not isinstance(section[key], bool):
         raise ConfigError(f"{key} 必须为布尔值")
     return section[key]
+
+
+def _robots(bots: list, secrets: Mapping[str, str]) -> list[Robot]:
+    """解析飞书机器人列表。
+
+    功能说明：按地址生成稳定队列标识，并校验重复地址和名称。
+    参数 bots：Webhook 字符串或包含独立配置的机器人表。
+    参数 secrets：环境变量映射，提供默认关键词和可选的凭证引用。
+    返回值：已启用的机器人列表。
+    """
+    if not isinstance(bots, list):
+        raise ConfigError("feishu.robots 必须是数组")
+    robots = []
+    for index, item in enumerate(bots, 1):
+        bot = {"webhook": item} if isinstance(item, str) else item
+        if not isinstance(bot, dict):
+            raise ConfigError(f"机器人第 {index} 项应为地址或配置表")
+        if "enabled" in bot and not _flag(bot, "enabled"):
+            continue
+        url = (
+            bot["webhook"].strip()
+            if "webhook" in bot
+            else _required(secrets, bot["webhook_env"])
+        )
+        parsed = urlparse(url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or any(ch.isspace() for ch in url)
+        ):
+            raise ConfigError(f"第 {index} 个机器人需要有效的 HTTPS 地址")
+        name = (
+            bot["name"].strip()
+            if "name" in bot
+            else "bot-" + hashlib.sha256(url.encode()).hexdigest()[:16]
+        )
+        if not name or any(r.name == name or r.webhook == url for r in robots):
+            raise ConfigError("机器人名称不能为空，名称和地址均须唯一")
+        keyword = (
+            _required(bot, "keyword")
+            if "keyword" in bot
+            else _required(secrets, bot.get("keyword_env", "FEISHU_KEYWORD"))
+        )
+        robots.append(Robot(name, url, keyword))
+    if not robots:
+        raise ConfigError("需要至少一个启用的机器人")
+    return robots

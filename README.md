@@ -16,27 +16,30 @@ X 默认监控 Tibo，排除回复与纯转发。设置 `include_replies` 或 `i
 
 ## 配置
 
-编辑 [config.toml](config.toml) 管理数据源开关、周期、账号、显示名称、翻译模型和飞书机器人列表。首次部署时复制 [.env.example](.env.example) 为 `.env` 并填写密钥。密钥仅保存在本机或服务器。含空格的关键词加双引号。
+首次部署时，复制 [config.example.toml](config.example.toml) 为 `config.toml`，复制 [.env.example](.env.example) 为 `.env`。两个本地文件都含敏感信息，Git 和 Docker 构建上下文均忽略它们。换机器部署时单独安全传输这两个文件。
+
+`.env` 保存 X 和翻译服务的密钥，以及默认飞书安全关键词。含空格的值请加双引号。
+
+```dotenv
+X_BEARER_TOKEN=
+TRANSLATION_API_KEY=
+FEISHU_KEYWORD="X 更新"
+```
+
+在 `config.toml` 中设置监控周期、目标账号和翻译模型。在 `[feishu]` 的列表里粘贴真实 Webhook，至少启用一个机器人。
 
 ```toml
 [feishu]
 message_max_length = 19000
 robots = [
-    { name = "群一", webhook_env = "FEISHU_WEBHOOK_URL" },
-    { name = "群二", webhook_env = "FEISHU_WEBHOOK_SECOND", keyword_env = "FEISHU_KEYWORD_SECOND" },
+    "https://open.feishu.cn/open-apis/bot/v2/hook/机器人一",  # 群一
+    "https://open.feishu.cn/open-apis/bot/v2/hook/机器人二",  # 群二
 ]
 ```
 
-每行一个机器人。新增时在列表中追加一行，在 `.env` 中添加对应 Webhook。默认共用 `FEISHU_KEYWORD`，独立关键词通过 `keyword_env` 指定。标题使用机器人的关键词，例如【X 更新】。名称是待发队列的标识，应唯一且保持稳定。设置 `enabled = false` 暂停投递，恢复同名机器人时会继续发送待发消息。新增机器人只接收加入后采集的事件。
+加群时直接追加一行地址。各群共用 `FEISHU_KEYWORD`，需要独立关键词时，该行可写成 `{ webhook = "https://…", keyword = "群关键词" },`。关键词用于通知标题，请与飞书安全设置保持一致。
 
-```dotenv
-X_BEARER_TOKEN=
-TRANSLATION_API_KEY=
-FEISHU_WEBHOOK_URL=
-FEISHU_KEYWORD="X 更新"
-FEISHU_WEBHOOK_SECOND=
-FEISHU_KEYWORD_SECOND="X 更新"
-```
+队列按地址的摘要识别机器人，调整顺序或修改注释不影响进度。注释整行可暂停投递，恢复相同地址时继续发送待发消息。新地址只接收加入后采集的事件。更新后按下方命令重新创建容器。
 
 ## Docker Compose 部署
 

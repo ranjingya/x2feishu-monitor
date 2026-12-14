@@ -42,7 +42,7 @@ class DualTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "config.toml"
         self.base = (
-            (Path(__file__).resolve().parents[1] / "config.toml")
+            (Path(__file__).resolve().parents[1] / "config.example.toml")
             .read_text(encoding="utf8")
             .split("robots = [")[0]
         )
@@ -199,3 +199,24 @@ class DualTests(unittest.TestCase):
         self.assertIn("12:44", str(card))
         self.assertNotIn("发布时间", str(card))
         self.assertNotIn("查看推文", str(card))
+
+    def test_url_list(self):
+        """直接粘贴地址，调整顺序时队列标识保持稳定。"""
+
+        def read(rows):
+            self.path.write_text(self.base + "robots = [" + rows + "]", encoding="utf8")
+            return Settings.load(self.path, self.env).robots
+
+        a, b = read('"https://example.org/a","https://example.org/b"')
+        self.assertEqual(a.keyword, "X 更新")
+        self.assertNotIn("https", a.name)
+        self.assertEqual(
+            (b, a), read('"https://example.org/b","https://example.org/a"')
+        )
+        self.assertEqual(
+            read('{webhook="https://example.org/b",keyword="测试"}')[0].keyword, "测试"
+        )
+        with self.assertRaises(ConfigError):
+            read('"https://example.org/a","https://example.org/a"')
+        with self.assertRaises(ConfigError):
+            read('"http://example.org"')
