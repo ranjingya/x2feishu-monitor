@@ -1,35 +1,76 @@
-name: Deploy
+name: 发布监控服务
 on:
   push:
-    tags: ['v**']
+    tags: ['v*']
 
-permissions:
-  contents: read
 concurrency: production
+env:
+  MONITOR_IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
 
 jobs:
-  deploy:
+  build:
+    name: 构建并推送镜像
     if: github.event.created
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 部署到服务器
+      - name: 发布到 GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$MONITOR_IMAGE" .
+          docker push "$MONITOR_IMAGE"
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 配置 SSH
+        env:
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: 上传版本配置并启动
         shell: bash
         env:
           HOST: ${{ secrets.SSH_HOST }}
           PORT: ${{ secrets.SSH_PORT || '22' }}
           USERNAME: ${{ secrets.SSH_USER }}
-          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
           DIR: ${{ vars.DEPLOY_PATH }}
+          TOKEN: ${{ github.token }}
         run: |
           [[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]]
-          umask 077
-          mkdir -p ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/deploy
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          git archive HEAD Dockerfile compose.yaml pyproject.toml uv.lock README.md src |
-            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/deploy -p "$PORT" "$USERNAME@$HOST" \
-              "cd '$DIR' && test -f .env && test -f config.toml && tar xf - && docker compose up -d --build --wait"
+          remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/deploy -p "$PORT" "$USERNAME@$HOST")
+          # 将版本写入服务器的 Compose 文件，重启时沿用该版本。
+          sed "s|\${MONITOR_IMAGE}|$MONITOR_IMAGE|" compose.yaml |
+            "${remote[@]}" "cd '$DIR' && test -f .env && test -f config.toml && cat > compose.next.yaml"
+
+          # 服务器只在本次拉取期间使用只读凭证。
+          echo "$TOKEN" | "${remote[@]}" "set -e; cd '$DIR'; GHCR_USER='$GITHUB_ACTOR'" '
+            DOCKER_CONFIG=$(mktemp -d)
+            export DOCKER_CONFIG
+            trap "rm -f -- $DOCKER_CONFIG/config.json; rmdir -- $DOCKER_CONFIG" EXIT
+            docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker compose -f compose.next.yaml pull
+            mv compose.next.yaml compose.yaml
+            docker compose up -d --no-build --wait
+          '

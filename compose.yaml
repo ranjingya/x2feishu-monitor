@@ -1,9 +1,7 @@
 services:
   monitor:
-    image: x2feishu-monitor:latest
+    image: ${MONITOR_IMAGE}
     container_name: x2feishu-monitor
-    build:
-      context: .
     env_file:
       - .env
     restart: unless-stopped
