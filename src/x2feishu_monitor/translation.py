@@ -8,6 +8,7 @@ from typing import Any
 import requests
 
 from x2feishu_monitor.config import Settings
+from x2feishu_monitor.diagnostics import network_detail, response_detail
 
 LOGGER = logging.getLogger(__name__)
 
@@ -69,17 +70,23 @@ class TranslationClient:
                 timeout=self.settings.translation_timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise TranslationError(f"请求翻译服务失败：{type(exc).__name__}") from exc
+            raise TranslationError(
+                f"请求翻译服务失败：{network_detail(exc, self.settings.translation_timeout_seconds)}"
+            ) from exc
 
-        try:
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            raise TranslationError(f"翻译服务返回 HTTP {response.status_code}") from exc
+        if response.status_code >= 400:
+            raise TranslationError(
+                f"翻译服务返回 {response_detail(response, self.settings)}"
+            )
 
         try:
             response_payload = response.json()
         except ValueError as exc:
             raise TranslationError("翻译服务返回了非 JSON 数据") from exc
+        if isinstance(response_payload, dict) and response_payload.get("error"):
+            raise TranslationError(
+                response_detail(response, self.settings, response_payload)
+            )
         translated_text = self._extract_text(response_payload)
         LOGGER.debug("帖子正文翻译完成")
         return translated_text

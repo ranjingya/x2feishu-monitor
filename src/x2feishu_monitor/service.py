@@ -133,7 +133,7 @@ class MonitorService:
             LOGGER.debug("本日已生成 X 告警，跳过重复通知")
             return
         reason = (
-            str(error)
+            str(error).split(" | ", 1)[0]
             if isinstance(error, ExternalServiceError)
             and str(error).startswith(("X API 返回 HTTP ", "X API Credits"))
             else "请求失败或接口响应异常"
@@ -226,7 +226,13 @@ class MonitorService:
                 translation = self.translation_client.translate(text)
             except TranslationError as exc:
                 failed = True
-                LOGGER.warning("翻译失败，保留原文：%s %s", event, exc)
+                LOGGER.warning(
+                    "%s 事件=%s 模型=%s 翻译失败，保留原文：%s",
+                    source.upper(),
+                    event,
+                    self.settings.translation_model,
+                    exc,
+                )
         cards = {
             name: split_card(
                 build(item, config, translation, failed),

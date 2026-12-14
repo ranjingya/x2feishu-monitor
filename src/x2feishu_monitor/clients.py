@@ -10,6 +10,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from x2feishu_monitor.config import Settings
+from x2feishu_monitor.diagnostics import network_detail, response_detail
 from x2feishu_monitor.models import Post
 
 LOGGER = logging.getLogger(__name__)
@@ -105,7 +106,12 @@ class XClient:
             if next_token:
                 params["pagination_token"] = next_token
 
-            payload = self._request_page(params)
+            try:
+                payload = self._request_page(params)
+            except ExternalServiceError as exc:
+                raise ExternalServiceError(
+                    f"{exc} | 用户=@{self.settings.x_username} 页码={page_number} since_id={since_id or '首次'}"
+                ) from exc
             raw_posts = payload.get("data") or []
             if not isinstance(raw_posts, list):
                 raise ExternalServiceError("X API 返回的 data 字段格式不正确")
@@ -168,17 +174,18 @@ class XClient:
             )
         except requests.RequestException as exc:
             raise ExternalServiceError(
-                f"请求 X API 失败：{type(exc).__name__}"
+                f"请求 X API 失败：{network_detail(exc, self.settings.request_timeout_seconds)}"
             ) from exc
 
-        if response.status_code == 402:
-            raise ExternalServiceError("X API Credits 已用尽或账户无法计费（HTTP 402）")
-        try:
-            response.raise_for_status()
-        except requests.RequestException as exc:
+        if response.status_code >= 400:
+            reason = (
+                "X API Credits 已用尽或账户无法计费"
+                if response.status_code == 402
+                else "X API 返回"
+            )
             raise ExternalServiceError(
-                f"X API 返回 HTTP {response.status_code}"
-            ) from exc
+                f"{reason} {response_detail(response, self.settings)}"
+            )
         try:
             payload = response.json()
         except ValueError as exc:
@@ -186,9 +193,14 @@ class XClient:
         if not isinstance(payload, dict):
             raise ExternalServiceError("X API 返回的 JSON 顶层格式不正确")
         if payload.get("errors") and not payload.get("data"):
-            raise ExternalServiceError("X API 返回错误且无可用推文")
+            raise ExternalServiceError(
+                f"X API 返回错误且无可用推文：{response_detail(response, self.settings, payload)}"
+            )
         if payload.get("errors"):
-            LOGGER.warning("X API 返回部分错误，已保留可用推文")
+            LOGGER.warning(
+                "X API 返回部分错误，已保留可用推文：%s",
+                response_detail(response, self.settings, payload),
+            )
         return payload
 
 
@@ -233,14 +245,12 @@ class FeishuClient:
             )
         except requests.RequestException as exc:
             raise ExternalServiceError(
-                f"请求飞书 Webhook 失败：{type(exc).__name__}"
+                f"请求飞书 Webhook 失败：{network_detail(exc, self.settings.request_timeout_seconds)}"
             ) from exc
-        try:
-            response.raise_for_status()
-        except requests.RequestException as exc:
+        if response.status_code >= 400:
             raise ExternalServiceError(
-                f"飞书 Webhook 返回 HTTP {response.status_code}"
-            ) from exc
+                f"飞书 Webhook 返回 {response_detail(response, self.settings)}"
+            )
         try:
             payload = response.json()
         except ValueError as exc:
@@ -250,7 +260,9 @@ class FeishuClient:
 
         code = payload.get("code", payload.get("StatusCode"))
         if code != 0:
-            raise ExternalServiceError(f"飞书 Webhook 发送失败：code={code}")
+            raise ExternalServiceError(
+                f"飞书 Webhook 发送失败：{response_detail(response, self.settings, payload)}"
+            )
         LOGGER.debug("飞书消息推送成功")
 
 
@@ -263,26 +275,44 @@ class DidClient:
 
     def _request(self, path, params):
         """访问公开数据接口并识别限流。"""
+        context = "Did " + path
+        if "page" in params:
+            context += f" 类型={params['kind']} 页码={params['page']}"
         try:
             response = self.session.get(
                 self.settings.did_url + path,
                 params={"lang": "zh-CN", **params},
                 timeout=self.settings.request_timeout_seconds,
             )
-            if response.status_code == 429:
-                retry = response.headers.get("Retry-After", "")
-                raise DidLimit(int(retry) if retry.isdigit() else 3600)
-            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ExternalServiceError(
+                f"{context} {network_detail(exc, self.settings.request_timeout_seconds)}"
+            ) from exc
+        if response.status_code == 429:
+            retry = response.headers.get("Retry-After", "")
+            raise DidLimit(
+                int(retry) if retry.isdigit() else 3600,
+                f"{context} {response_detail(response, self.settings)}",
+            )
+        if response.status_code >= 400:
+            raise ExternalServiceError(
+                f"{context} {response_detail(response, self.settings)}"
+            )
+        try:
             payload = response.json()
-            if (
-                not isinstance(payload, dict)
-                or payload.get("ok") is not True
-                or not isinstance(payload.get("data"), dict)
-            ):
-                raise ValueError
-            return payload["data"]
-        except (requests.RequestException, ValueError) as exc:
-            raise ExternalServiceError(f"读取 Did 失败：{type(exc).__name__}") from exc
+        except ValueError as exc:
+            raise ExternalServiceError(
+                f"{context} HTTP {response.status_code} 返回非 JSON 数据"
+            ) from exc
+        if (
+            not isinstance(payload, dict)
+            or payload.get("ok") is not True
+            or not isinstance(payload.get("data"), dict)
+        ):
+            raise ExternalServiceError(
+                f"{context} 响应异常：{response_detail(response, self.settings, payload)}"
+            )
+        return payload["data"]
 
     def status(self):
         """获取最近的两类重置和待兑现预告。"""
@@ -306,6 +336,6 @@ class DidClient:
 class DidLimit(ExternalServiceError):
     """记录限流等待秒数。"""
 
-    def __init__(self, seconds):
+    def __init__(self, seconds, context="Did HTTP 429"):
         self.seconds = seconds
-        super().__init__(f"Did 限流，等待 {seconds} 秒")
+        super().__init__(f"{context} 限流，等待 {seconds} 秒")

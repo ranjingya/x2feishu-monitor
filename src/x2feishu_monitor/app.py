@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import signal
 import sys
 import threading
@@ -72,6 +73,8 @@ def run_forever(
     report_at = time.monotonic() + 3600
     rounds = failures = deferred = 0
     previous_error = None
+    repeats = 0
+    consecutive = 0
     while not stop_event.is_set():
         started_at = time.monotonic()
         if started_at >= report_at:
@@ -85,23 +88,38 @@ def run_forever(
             rounds = failures = deferred = 0
             report_at = started_at + 3600
         rounds += 1
+        started_request = time.perf_counter()
         try:
             service.run_cycle(source)
         except (ExternalServiceError, ValueError) as exc:
             failures += 1
-            if str(exc) != previous_error:
-                LOGGER.warning("%s 本轮失败，后续自动重试：%s", label, exc)
-                previous_error = str(exc)
-            else:
-                LOGGER.debug("%s 持续失败：%s", label, exc)
+            consecutive += 1
+            signature = re.sub(r"请求ID=[^ |]+", "请求ID", str(exc))
+            repeats = repeats + 1 if signature == previous_error else 1
+            previous_error = signature
+            level = (
+                logging.WARNING if repeats == 1 or repeats % 10 == 0 else logging.DEBUG
+            )
+            LOGGER.log(
+                level,
+                "%s 连续失败 %d 轮 | 本轮耗时 %.2f 秒 | %s | 后续自动重试",
+                label,
+                consecutive,
+                time.perf_counter() - started_request,
+                exc,
+            )
         except Exception:
             failures += 1
+            consecutive += 1
+            previous_error = "未预期异常"
             LOGGER.exception("%s 轮询异常，下轮重试", label)
         else:
             if service.deferred:
                 deferred += 1
             elif previous_error is not None:
-                LOGGER.info("%s 轮询恢复正常", label)
+                LOGGER.info("%s 轮询恢复正常，此前连续失败 %d 轮", label, consecutive)
+                consecutive = 0
+                repeats = 0
                 previous_error = None
         finally:
             state_store.touch_heartbeat(source)
