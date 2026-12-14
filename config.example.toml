@@ -1,46 +1,39 @@
 [monitor]
-state_db_path = "/data/state.db"   # SQLite 进度和待发队列，默认 /data/state.db
-display_utc_offset = "+08:00"      # 卡片时间和每日告警的换日偏移，默认 +08:00
-request_timeout_seconds = 20       # X、Did 和飞书请求超时，默认 20 秒，范围 1–120 秒
-log_level = "INFO"                 # 默认 INFO，逐轮排查用 DEBUG，仅看异常用 WARNING
+state_db_path = "/data/state.db"
+display_utc_offset = "+08:00"
+request_timeout_seconds = 20
+log_level = "INFO"
 
 [x]
-enabled = true                     # 必填。启用时在 .env 设置 X_BEARER_TOKEN
-user_id = "1953337039510003712"    # 必填。X 账号的数字 ID，用于查询推文
-username = "thsottiaux"            # 必填。账号用户名，用于拼接推文链接
-display_name = "Tibo"              # 卡片显示名称，省略时显示 @用户名
-poll_interval_seconds = 60         # 默认每 60 秒查一次，最短 30 秒
-include_replies = false            # 是否推送回复及上下文，默认 false
-include_retweets = false           # 是否推送纯转发，默认 false
-max_results = 100                  # 每页推文数，默认 100，范围 5–100
-max_pages_per_poll = 10            # 单轮分页上限，默认 10，范围 1–100
-initial_since_id = ""              # 仅首次生效。默认留空跳过历史，填推文 ID 可从该条之后开始
+enabled = true
+user_id = "1953337039510003712"
+username = "thsottiaux"
+display_name = "Tibo"
+poll_interval_seconds = 60
+include_replies = false
+include_retweets = false
+max_results = 100
+max_pages_per_poll = 10
+initial_since_id = ""  # 首次启动留空跳过历史推文
 
 [didcodexreset]
-enabled = true                     # 必填。监控重置预告和完成事件，与 X 至少启用一路
-base_url = "https://didcodexreset.com/openapi/v1" # 必填。Did 公开接口的基础地址
-poll_interval_seconds = 90         # 必填。状态查询间隔，最短 60 秒
-reconcile_interval_seconds = 900   # 分类补查预告和完成记录，默认 900 秒，最短 90 秒
+enabled = true
+base_url = "https://didcodexreset.com/openapi/v1"
+poll_interval_seconds = 90
+reconcile_interval_seconds = 900  # 定期补查预告和完成记录
 
 [translation]
-enabled = true                     # 必填。控制模型翻译，Did 自带的中文译文优先使用
-api_url = "https://api.deepseek.com/v1/chat/completions" # 启用时必填。完整请求地址，密钥在 .env 设置 TRANSLATION_API_KEY
-model = "deepseek-flash"           # 启用时必填。翻译服务支持的模型名
-target_language = "简体中文"           # 模型翻译的目标语言，默认简体中文
-timeout_seconds = 30               # 单次翻译超时，默认 30 秒，范围 1–120 秒
+enabled = true
+api_url = "https://api.deepseek.com/v1/chat/completions"
+model = "deepseek-flash"
+target_language = "简体中文"
+timeout_seconds = 30
 
 [feishu]
-message_max_length = 19000         # 单条消息的字节上限，默认 19000，范围 500–30000，超长时分卡发送
+message_max_length = 19000
 
-# 每行一个机器人，末尾保留逗号。普通群直接填带引号的 URL，至少启用一个群。
-# 需要独立设置时使用 { webhook = "https://…", keyword = "群关键词" }。
-# webhook     机器人地址。也可用 webhook_env 指定保存地址的环境变量名。
-# enabled     默认 true。设为 false 或注释整行可暂停该群。
-# x_alerts    默认 false。最多一个群设为 true，接收 X 故障告警。
-#             一小时内连续失败 10 轮触发，每个自然日最多一次，成功即清零。
-# keyword     默认读取 .env 中的 FEISHU_KEYWORD，须与群机器人安全关键词一致。
-# keyword_env 可指定其他关键词环境变量名。直接填写的 keyword 优先。
-# name        默认用地址摘要标识投递队列。自定义名称须唯一，修改会切换队列。
+# 默认启用，名称自动生成，关键词取自 FEISHU_KEYWORD。
+# x_alerts 默认 false，仅一个群可设为 true 接收故障告警。
 robots = [
     # { webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/告警群标识", x_alerts = true },
     # "https://open.feishu.cn/open-apis/bot/v2/hook/普通群标识",
