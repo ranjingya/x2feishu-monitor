@@ -1,0 +1,39 @@
+[monitor]
+state_db_path = "/data/state.db"
+display_utc_offset = "+08:00"
+request_timeout_seconds = 20
+log_level = "INFO"
+
+[x]
+enabled = true
+user_id = "1953337039510003712"
+username = "thsottiaux"
+display_name = "Tibo"
+poll_interval_seconds = 60
+include_replies = false
+include_retweets = false
+max_results = 100
+max_pages_per_poll = 10
+initial_since_id = ""
+
+[didcodexreset]
+enabled = true
+base_url = "https://didcodexreset.com/openapi/v1"
+poll_interval_seconds = 90
+reconcile_interval_seconds = 900
+
+[translation]
+enabled = true
+api_url = "https://api.deepseek.com/v1/chat/completions"
+model = "deepseek-flash"
+target_language = "简体中文"
+timeout_seconds = 30
+
+[feishu]
+message_max_length = 19000
+
+# 每个机器人占一行，默认共用 FEISHU_KEYWORD。名称用于关联待发消息。
+robots = [
+    { name = "杂七杂八", webhook_env = "FEISHU_WEBHOOK_URL" },
+    # { name = "第二个群", webhook_env = "FEISHU_WEBHOOK_SECOND", keyword_env = "FEISHU_KEYWORD_SECOND" },
+]

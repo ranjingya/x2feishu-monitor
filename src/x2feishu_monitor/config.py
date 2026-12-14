@@ -1,12 +1,13 @@
-"""从环境变量加载服务配置。"""
+"""从 TOML 和进程环境加载服务配置。"""
 
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Mapping
 from urllib.parse import urlparse
 
 
@@ -56,6 +57,15 @@ def _boolean(environ: Mapping[str, str], name: str, default: bool) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class Robot:
+    """以稳定名称区分接收方。"""
+
+    name: str
+    webhook: str
+    keyword: str
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """服务的全部运行配置。"""
 
@@ -81,12 +91,106 @@ class Settings:
     translation_target_language: str
     translation_timeout_seconds: int
     log_level: str
+    robots: tuple[Robot, ...] = ()
+    x_enabled: bool = True
+    display_name: str = ""
+    did_enabled: bool = False
+    did_url: str = ""
+    did_interval: int = 90
+    reconcile_interval: int = 900
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
+    def load(
+        cls, path: Path = Path("config.toml"), environ: Mapping[str, str] | None = None
+    ) -> Settings:
+        """加载运行配置。
+
+        功能说明：读取普通参数并按环境变量名解析启用机器人的密钥。
+        参数 path：配置文件位置。
+        参数 environ：密钥映射，默认读取进程环境。
+        返回值：通过校验的服务配置。
+        """
+        secrets = os.environ if environ is None else environ
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+            x = data["x"]
+            did = data["didcodexreset"]
+            bots = data["feishu"]["robots"]
+            if not isinstance(bots, list):
+                raise ConfigError("feishu.robots 必须是数组")
+            robots = []
+            for bot in bots:
+                if "enabled" in bot and not _flag(bot, "enabled"):
+                    continue
+                name = bot["name"].strip()
+                url = _required(secrets, bot["webhook_env"])
+                if not name or any(r.name == name or r.webhook == url for r in robots):
+                    raise ConfigError("机器人名称不能为空，名称和地址均须唯一")
+                if urlparse(url).scheme != "https" or not urlparse(url).hostname:
+                    raise ConfigError("机器人地址必须为 HTTPS")
+                robots.append(
+                    Robot(
+                        name,
+                        url,
+                        _required(secrets, bot.get("keyword_env", "FEISHU_KEYWORD")),
+                    )
+                )
+            if not robots:
+                raise ConfigError("需要至少一个启用的机器人")
+            values = {}
+            for group, prefix in [
+                ("monitor", ""),
+                ("translation", "TRANSLATION_"),
+                ("x", "X_"),
+                ("feishu", "FEISHU_"),
+            ]:
+                for k, v in data[group].items():
+                    if k not in ("robots", "enabled", "display_name"):
+                        values[prefix + k.upper()] = str(v)
+            for k in ("POLL_INTERVAL_SECONDS", "INITIAL_SINCE_ID"):
+                values[k] = values.pop("X_" + k, "60" if k.startswith("POLL") else "")
+            x_enabled, did_enabled = _flag(x, "enabled"), _flag(did, "enabled")
+            if not (x_enabled or did_enabled):
+                raise ConfigError("至少启用一个数据源")
+            base = did["base_url"].rstrip("/")
+            if urlparse(base).scheme != "https" or not urlparse(base).hostname:
+                raise ConfigError("Did 地址必须为 HTTPS")
+            values.update(
+                X_BEARER_TOKEN=secrets.get("X_BEARER_TOKEN", ""),
+                FEISHU_WEBHOOK_URL=robots[0].webhook,
+                FEISHU_KEYWORD=robots[0].keyword,
+                TRANSLATION_API_KEY=secrets.get("TRANSLATION_API_KEY", ""),
+                TRANSLATION_ENABLED=str(_flag(data["translation"], "enabled")),
+                DID_INTERVAL=str(did["poll_interval_seconds"]),
+                RECONCILE_INTERVAL=str(did.get("reconcile_interval_seconds", 900)),
+            )
+            return replace(
+                cls.from_env(values, x_enabled=x_enabled),
+                robots=tuple(robots),
+                display_name=x.get("display_name", "").strip(),
+                x_enabled=x_enabled,
+                did_enabled=did_enabled,
+                reconcile_interval=_integer(values, "RECONCILE_INTERVAL", 900, 90),
+                did_url=base,
+                did_interval=_integer(values, "DID_INTERVAL", 90, 60),
+            )
+        except (
+            OSError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            tomllib.TOMLDecodeError,
+        ) as exc:
+            raise ConfigError(f"请检查配置文件 {path}：{exc}") from exc
+
+    @classmethod
+    def from_env(
+        cls, environ: Mapping[str, str] | None = None, *, x_enabled: bool = True
+    ) -> Settings:
         """从环境变量构建配置。
 
         功能说明：读取、校验并规范化监控服务需要的全部环境变量。
+        参数 x_enabled：是否要求 X 凭证。
         参数 environ：环境变量映射；为空时读取当前进程环境。
         返回值：校验通过的不可变 Settings 配置对象。
         """
@@ -139,13 +243,13 @@ class Settings:
             raise ConfigError("TRANSLATION_TARGET_LANGUAGE 不能为空")
 
         return cls(
-            x_bearer_token=_required(values, "X_BEARER_TOKEN"),
+            x_bearer_token=_required(values, "X_BEARER_TOKEN") if x_enabled else "",
             x_user_id=user_id,
             x_username=_required(values, "X_USERNAME").lstrip("@"),
             feishu_webhook_url=webhook_url,
             feishu_keyword=_required(values, "FEISHU_KEYWORD"),
             state_db_path=Path(values.get("STATE_DB_PATH", "/data/state.db").strip()),
-            poll_interval_seconds=_integer(values, "POLL_INTERVAL_SECONDS", 300, 30),
+            poll_interval_seconds=_integer(values, "POLL_INTERVAL_SECONDS", 60, 30),
             request_timeout_seconds=_integer(
                 values, "REQUEST_TIMEOUT_SECONDS", 20, 1, 120
             ),
@@ -168,3 +272,10 @@ class Settings:
             ),
             log_level=log_level,
         )
+
+
+def _flag(section: dict, key: str) -> bool:
+    """检查开关类型。"""
+    if not isinstance(section[key], bool):
+        raise ConfigError(f"{key} 必须为布尔值")
+    return section[key]

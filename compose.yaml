@@ -10,6 +10,7 @@ services:
     init: true
     volumes:
       - monitor-data:/data
+      - ./config.toml:/app/config.toml:ro
     healthcheck:
       test: ["CMD", "/app/.venv/bin/x2feishu-monitor", "--healthcheck"]
       interval: 30s

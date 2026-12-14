@@ -175,7 +175,7 @@ class XClient:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise ExternalServiceError(
-                f"X API 返回 HTTP {response.status_code}：{response.text[:500]}"
+                f"X API 返回 HTTP {response.status_code}"
             ) from exc
         try:
             payload = response.json()
@@ -228,12 +228,14 @@ class FeishuClient:
                 timeout=self.settings.request_timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise ExternalServiceError(f"请求飞书 Webhook 失败：{exc}") from exc
+            raise ExternalServiceError(
+                f"请求飞书 Webhook 失败：{type(exc).__name__}"
+            ) from exc
         try:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise ExternalServiceError(
-                f"飞书 Webhook 返回 HTTP {response.status_code}：{response.text[:500]}"
+                f"飞书 Webhook 返回 HTTP {response.status_code}"
             ) from exc
         try:
             payload = response.json()
@@ -249,3 +251,60 @@ class FeishuClient:
                 f"飞书 Webhook 发送失败：code={code}, message={message}"
             )
         LOGGER.info("飞书消息推送成功")
+
+
+class DidClient:
+    """读取 Did 的重置事件。"""
+
+    def __init__(self, settings, session=None):
+        self.settings = settings
+        self.session = session or requests.Session()
+
+    def _request(self, path, params):
+        """访问公开数据接口并识别限流。"""
+        try:
+            response = self.session.get(
+                self.settings.did_url + path,
+                params={"lang": "zh-CN", **params},
+                timeout=self.settings.request_timeout_seconds,
+            )
+            if response.status_code == 429:
+                retry = response.headers.get("Retry-After", "")
+                raise DidLimit(int(retry) if retry.isdigit() else 3600)
+            response.raise_for_status()
+            payload = response.json()
+            if (
+                not isinstance(payload, dict)
+                or payload.get("ok") is not True
+                or not isinstance(payload.get("data"), dict)
+            ):
+                raise ValueError
+            return payload["data"]
+        except (requests.RequestException, ValueError) as exc:
+            raise ExternalServiceError(f"读取 Did 失败：{type(exc).__name__}") from exc
+
+    def status(self):
+        """获取最近的两类重置和待兑现预告。"""
+        data = self._request("/status", {})
+        keys = ("latestGlobal", "latestBanked", "nextScheduled")
+        if not all(k in data for k in keys):
+            raise ExternalServiceError("Did 状态缺少必要字段")
+        return [data[k] for k in keys if data[k] is not None]
+
+    def page(self, number, kind):
+        """按类型查询一页记录。"""
+        LOGGER.info("读取 Did %s 第 %d 页", kind, number)
+        data = self._request("/records", {"page": number, "pageSize": 10, "kind": kind})
+        if not isinstance(data.get("items"), list) or not isinstance(
+            data.get("hasNext"), bool
+        ):
+            raise ExternalServiceError("Did 分页格式异常")
+        return data["items"], data["hasNext"]
+
+
+class DidLimit(ExternalServiceError):
+    """记录限流等待秒数。"""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        super().__init__(f"Did 限流，等待 {seconds} 秒")

@@ -1,199 +1,31 @@
-"""监控业务流程与消息格式化。"""
+"""协调两路采集与飞书投递。"""
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timedelta, timezone
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
-from x2feishu_monitor.clients import FeishuClient, XClient
-from x2feishu_monitor.config import Settings
-from x2feishu_monitor.models import Post
-from x2feishu_monitor.state import StateStore
-from x2feishu_monitor.translation import TranslationClient, TranslationError
+from .cards import build_post_card, build_reset_card, split_card
+from .clients import DidClient, DidLimit, ExternalServiceError, FeishuClient, XClient
+from .config import Settings
+from .state import StateStore
+from .translation import TranslationClient, TranslationError
 
 LOGGER = logging.getLogger(__name__)
 
 
-def _format_created_at(raw_value: str | None, utc_offset: str) -> str | None:
-    """将 X 的 UTC 时间转换为配置的固定 UTC 偏移。"""
-    if not raw_value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
-        sign = 1 if utc_offset.startswith("+") else -1
-        hours, minutes = (int(part) for part in utc_offset[1:].split(":"))
-        target_timezone = timezone(sign * timedelta(hours=hours, minutes=minutes))
-        local_time = parsed.astimezone(target_timezone).strftime("%Y-%m-%d %H:%M:%S")
-        return f"{local_time} UTC{utc_offset}"
-    except ValueError:
-        LOGGER.warning("无法转换帖子时间，保留原始值：%s", raw_value)
-        return raw_value
-
-
-def _escape_lark_markdown(text: str) -> str:
-    """转义帖子正文中的飞书 Markdown 控制字符。"""
-    escaped = text.replace("\\", "\\\\")
-    for character in ("`", "*", "_", "~", "[", "]"):
-        escaped = escaped.replace(character, f"\\{character}")
-    return escaped
-
-
-def _truncate_card_text(text: str, maximum_length: int, post_id: str) -> str:
-    """按卡片内容预算截断文本。"""
-    if len(text) <= maximum_length:
-        return text
-    LOGGER.warning("帖子卡片内容超过飞书消息上限，已截断：post_id=%s", post_id)
-    return f"{text[: maximum_length - 1]}…"
-
-
-def build_post_card(
-    post: Post,
-    settings: Settings,
-    translation: str | None = None,
-    translation_failed: bool = False,
-) -> dict[str, Any]:
-    """生成包含原文、译文和原文按钮的飞书交互式卡片。"""
-    is_reply = post.reply_to_post_id is not None
-    section_count = (
-        1 + int(is_reply) + int(translation is not None or translation_failed)
-    )
-    available_length = settings.feishu_message_max_length - 300
-    if available_length < 100:
-        raise ValueError("FEISHU_MESSAGE_MAX_LENGTH 过小，无法容纳卡片固定内容")
-    section_length = max(50, available_length // section_count)
-
-    elements: list[dict[str, Any]] = []
-    if is_reply:
-        reply_target = (
-            f"@{post.reply_to_username}"
-            if post.reply_to_username
-            else post.reply_to_name or "原作者"
-        )
-        replied_to_text = (
-            post.reply_to_text or "原推文内容不可用，可通过下方按钮尝试查看。"
-        )
-        replied_to_text = _truncate_card_text(
-            _escape_lark_markdown(replied_to_text), section_length, post.id
-        )
-        elements.extend(
-            [
-                {
-                    "tag": "div",
-                    "text": {
-                        "tag": "lark_md",
-                        "content": f"**被回复的推文 · {reply_target}**\n{replied_to_text}",
-                    },
-                },
-                {"tag": "hr"},
-            ]
-        )
-
-    original_text = _truncate_card_text(
-        _escape_lark_markdown(post.text), section_length, post.id
-    )
-    original_label = "回复内容" if is_reply else "原文"
-    elements.append(
-        {
-            "tag": "div",
-            "text": {
-                "tag": "lark_md",
-                "content": f"**{original_label}**\n{original_text}",
-            },
-        }
-    )
-
-    if translation is not None or translation_failed:
-        if translation is not None:
-            translated_text = _truncate_card_text(
-                _escape_lark_markdown(translation), section_length, post.id
-            )
-        else:
-            translated_text = "翻译服务暂时不可用，本次仅推送原文。"
-        elements.extend(
-            [
-                {"tag": "hr"},
-                {
-                    "tag": "div",
-                    "text": {
-                        "tag": "lark_md",
-                        "content": (
-                            f"**{settings.translation_target_language}译文**\n"
-                            f"{translated_text}"
-                        ),
-                    },
-                },
-            ]
-        )
-
-    created_at = _format_created_at(post.created_at, settings.display_utc_offset)
-    if created_at:
-        elements.append(
-            {
-                "tag": "note",
-                "elements": [
-                    {"tag": "plain_text", "content": f"发布时间：{created_at}"}
-                ],
-            }
-        )
-
-    actions: list[dict[str, Any]] = []
-    if post.reply_to_post_id:
-        if post.reply_to_username:
-            replied_to_url = (
-                f"https://x.com/{post.reply_to_username}/status/{post.reply_to_post_id}"
-            )
-        else:
-            replied_to_url = f"https://x.com/i/web/status/{post.reply_to_post_id}"
-        actions.append(
-            {
-                "tag": "button",
-                "type": "default",
-                "text": {"tag": "plain_text", "content": "查看被回复推文"},
-                "url": replied_to_url,
-            }
-        )
-
-    post_url = f"https://x.com/{settings.x_username}/status/{post.id}"
-    actions.append(
-        {
-            "tag": "button",
-            "type": "primary",
-            "text": {
-                "tag": "plain_text",
-                "content": "查看回复原文" if is_reply else "查看 X 原文",
-            },
-            "url": post_url,
-        }
-    )
-    elements.append(
-        {
-            "tag": "action",
-            "actions": actions,
-        }
-    )
-    if is_reply:
-        header_text = (
-            f"【{settings.feishu_keyword}】@{settings.x_username} 回复了 "
-            f"@{post.reply_to_username}"
-            if post.reply_to_username
-            else f"【{settings.feishu_keyword}】@{settings.x_username} 发布了回复"
-        )
-    else:
-        header_text = (
-            f"【{settings.feishu_keyword}】@{settings.x_username} 发布了新帖子"
-        )
+def destinations(settings):
+    """构建每个机器人的独立配置。"""
     return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "template": "blue",
-            "title": {
-                "tag": "plain_text",
-                "content": header_text,
-            },
-        },
-        "elements": elements,
-    }
+        r.name: replace(
+            settings, feishu_keyword=r.keyword, feishu_webhook_url=r.webhook
+        )
+        for r in settings.robots
+    } or {"main": settings}
 
 
 def build_test_card(settings: Settings) -> dict[str, Any]:
@@ -229,6 +61,7 @@ class MonitorService:
         feishu_client: FeishuClient,
         state_store: StateStore,
         translation_client: TranslationClient | None = None,
+        did_client: DidClient | None = None,
     ) -> None:
         """初始化监控服务。
 
@@ -237,12 +70,18 @@ class MonitorService:
         参数 x_client：X API 客户端。
         参数 feishu_client：飞书 Webhook 客户端。
         参数 state_store：SQLite 状态存储。
+        参数 did_client：可选的重置事件客户端。
         参数 translation_client：可选的帖子翻译客户端。
         返回值：无。
         """
         self.settings = settings
         self.x_client = x_client
-        self.feishu_client = feishu_client
+        self.targets = destinations(settings)
+        self.clients = {
+            name: (feishu_client if i == 0 else FeishuClient(config))
+            for i, (name, config) in enumerate(self.targets.items())
+        }
+        self.did = did_client or DidClient(settings)
         self.state_store = state_store
         self.translation_client = translation_client
 
@@ -276,59 +115,197 @@ class MonitorService:
         self.state_store.set("initialized", "1")
         LOGGER.info("监控基线初始化完成")
 
-    def run_cycle(self) -> int:
-        """执行一轮查询与推送。
+    def _queue(self, source, event, item, progress):
+        """构建并保存每个机器人的待发卡片。
 
-        功能说明：读取上次游标、获取新增帖子、按时间正序推送，并在每条成功后保存游标。
+        功能说明：共享一次翻译结果，优先采用 Did 自带译文。
+        参数 source：来源标识。
+        参数 event：事件唯一键。
+        参数 item：推文或重置记录。
+        参数 progress：随卡片提交的进度。
+        返回值：无。
+        """
+        is_x = source == "x"
+        build = build_post_card if is_x else build_reset_card
+        text = item.text if is_x else item.get("text")
+        translation = (
+            self.state_store.get("translation:" + event)
+            if is_x
+            else (item.get("translatedText") or "").strip()
+        )
+        failed = False
+        if not translation and text and self.translation_client:
+            try:
+                translation = self.translation_client.translate(text)
+            except TranslationError as exc:
+                failed = True
+                LOGGER.warning("翻译失败，保留原文：%s %s", event, exc)
+        cards = {
+            name: split_card(
+                build(item, config, translation, failed),
+                config.feishu_message_max_length,
+            )
+            for name, config in self.targets.items()
+        }
+        self.state_store.enqueue(source, event, cards, progress)
+        if is_x:
+            self.state_store.delete("translation:" + event)
+        LOGGER.info("已入队：%s %s，机器人数量=%d", source, event, len(cards))
+
+    def _deliver(self, source, name):
+        """按顺序投递一个机器人待发的卡片。
+
+        功能说明：单张确认，失败保留队列并等待下个周期。
+        参数 source：来源标识。
+        参数 name：机器人名称。
+        返回值：成功推送的事件集合。
+        """
+        sent = set()
+        for seq, event, raw in self.state_store.pending(source, name):
+            self.clients[name].send_card(json.loads(raw))
+            self.state_store.acknowledge(seq)
+            sent.add(event)
+            LOGGER.info("投递成功：%s %s 机器人=%s", source, event, name)
+        return sent
+
+    def run_cycle(self, source="x"):
+        """独立执行一个来源的一轮采集和投递。
+
+        功能说明：采集异常时仍尝试清空积压，各机器人并行投递。
+        参数 source：x 或 did。
+        返回值：本轮送达的不同事件数。
+        """
+        LOGGER.info("开始轮询 %s", source)
+        failed = []
+        sent = set()
+        try:
+            if source == "x":
+                self._poll_x()
+            else:
+                self._poll_did()
+        finally:
+            with ThreadPoolExecutor(max_workers=len(self.targets)) as pool:
+                tasks = {
+                    name: pool.submit(self._deliver, source, name)
+                    for name in self.targets
+                }
+                for name, task in tasks.items():
+                    try:
+                        sent.update(task.result())
+                    except ExternalServiceError as exc:
+                        failed.append(name)
+                        LOGGER.warning(
+                            "机器人 %s 投递失败，保留待发消息：%s", name, exc
+                        )
+        if failed:
+            raise ExternalServiceError("投递失败：" + ",".join(failed))
+        LOGGER.info("%s 轮询完成，已发送事件数=%d", source, len(sent))
+        return len(sent)
+
+    def _poll_x(self):
+        """采集 X 推文。
+
+        功能说明：首次建立基线，此后按帖子编号升序入队。
         参数：无。
-        返回值：本轮成功推送的帖子数量。
+        返回值：无。
         """
         if self.state_store.get("initialized") != "1":
             self.initialize()
-            return 0
+            return
+        last = self.state_store.get("last_seen_id")
+        for post in sorted(
+            self.x_client.fetch_posts(since_id=last), key=lambda p: int(p.id)
+        ):
+            if last and int(post.id) <= int(last):
+                continue
+            self._queue("x", post.id, post, {"last_seen_id": post.id})
+            last = post.id
 
-        last_seen_id = self.state_store.get("last_seen_id")
-        LOGGER.info("开始轮询 X：last_seen_id=%s", last_seen_id or "无")
-        posts = self.x_client.fetch_posts(since_id=last_seen_id)
-        if last_seen_id:
-            posts = [post for post in posts if int(post.id) > int(last_seen_id)]
-        ordered_posts = sorted(posts, key=lambda post: int(post.id))
-        if not ordered_posts:
-            LOGGER.info("本轮未发现新帖子")
-            return 0
+    def _poll_did(self):
+        """采集重置公告。
 
-        pushed_count = 0
-        for post in ordered_posts:
-            LOGGER.info("开始处理新帖子：post_id=%s", post.id)
-            translation: str | None = None
-            translation_failed = False
-            translation_cache_key = f"translation:{post.id}"
-            if self.translation_client is not None:
-                translation = self.state_store.get(translation_cache_key)
-                if translation is None:
-                    try:
-                        translation = self.translation_client.translate(post.text)
-                        if translation:
-                            self.state_store.set(translation_cache_key, translation)
-                    except TranslationError as exc:
-                        translation_failed = True
-                        LOGGER.warning(
-                            "帖子翻译失败，将仅推送原文：post_id=%s, error=%s",
-                            post.id,
-                            exc,
-                        )
+        功能说明：首次保存当前记录，以后按稳定信号及事件类型去重，跨页追赶新增公告。
+        参数：无。
+        返回值：无。
+        """
+        store = self.state_store
+        if float(store.get("did:retry") or 0) > time.time():
+            LOGGER.warning("Did 尚在限流等待期")
+            return
+        try:
+            self._sync_did()
+        except DidLimit as exc:
+            store.set("did:retry", str(time.time() + exc.seconds))
+            raise
 
-            card = build_post_card(
-                post,
-                self.settings,
-                translation=translation,
-                translation_failed=translation_failed,
-            )
-            self.feishu_client.send_card(card)
-            self.state_store.set("last_seen_id", post.id)
-            self.state_store.delete(translation_cache_key)
-            pushed_count += 1
-            LOGGER.info("新帖子处理完成：post_id=%s", post.id)
+    def _sync_did(self):
+        """合并状态快照与分类历史。
 
-        LOGGER.info("本轮轮询完成：pushed_count=%s", pushed_count)
-        return pushed_count
+        功能说明：首次只建基线，定期按分类游标补齐快照之间的短暂事件。
+        参数：无。
+        返回值：无。
+        """
+        store = self.state_store
+        first = not store.get("did:initialized")
+        now = time.time()
+        changes = {}
+        records = {}
+
+        def collect(r):
+            if (
+                not isinstance(r, dict)
+                or not r.get("id")
+                or r.get("kind") not in ("reset_scheduled", "reset_completed")
+            ):
+                raise ExternalServiceError("Did 事件字段异常")
+            identity = r.get("signalId") or r["id"]
+            key = f"did:{r['kind']}:{identity}"
+            records.setdefault(key, r)
+            return key
+
+        for r in self.did.status():
+            collect(r)
+        if (
+            first
+            or now - float(store.get("did:checked") or 0)
+            >= self.settings.reconcile_interval
+        ):
+            for kind in ("reset_scheduled", "reset_completed"):
+                cursor = "did:head:" + kind
+                previous = store.get(cursor)
+                page = 1
+                while True:
+                    items, more = self.did.page(page, kind)
+                    keys = []
+                    for r in items:
+                        keys.append(collect(r))
+                        if keys[-1] == previous:
+                            break
+                    if page == 1 and keys:
+                        changes[cursor] = keys[0]
+                    if first or previous in keys or not more or not items:
+                        break
+                    page += 1
+                    if page > 100:
+                        raise ExternalServiceError("Did 分页超限")
+            changes["did:checked"] = str(now)
+        if first:
+            changes.update(dict.fromkeys(records, "1"))
+            changes["did:initialized"] = "1"
+            LOGGER.info("Did 已建立基线，共 %d 条", len(records))
+        else:
+
+            def timestamp(pair):
+                r = pair[1]
+                return (
+                    r.get("announcedAt")
+                    or r.get("effectiveAt")
+                    or r.get("completedAt")
+                    or ""
+                )
+
+            for key, record in sorted(records.items(), key=timestamp):
+                if not store.get(key):
+                    self._queue("did", key, record, {key: "1"})
+        if changes:
+            store.enqueue("did", "", {}, changes)

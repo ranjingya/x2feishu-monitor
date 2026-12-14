@@ -8,10 +8,11 @@ import signal
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from x2feishu_monitor.clients import ExternalServiceError, FeishuClient, XClient
 from x2feishu_monitor.config import ConfigError, Settings
-from x2feishu_monitor.service import MonitorService, build_test_card
+from x2feishu_monitor.service import MonitorService, build_test_card, destinations
 from x2feishu_monitor.state import StateStore
 from x2feishu_monitor.translation import TranslationClient
 
@@ -20,6 +21,7 @@ LOGGER = logging.getLogger(__name__)
 
 def configure_logging(level: str) -> None:
     """配置标准输出日志。"""
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.basicConfig(
         level=getattr(logging, level),
         format="%(asctime)s %(levelname)s %(name)s - %(message)s",
@@ -50,6 +52,7 @@ def build_service(settings: Settings) -> tuple[MonitorService, StateStore]:
 def run_forever(
     service: MonitorService,
     state_store: StateStore,
+    source: str,
     interval_seconds: int,
     stop_event: threading.Event,
 ) -> None:
@@ -58,22 +61,23 @@ def run_forever(
     功能说明：按固定周期运行监控，记录每轮结果，并在异常后继续下一轮。
     参数 service：负责单轮查询和推送的监控服务。
     参数 state_store：用于更新容器健康检查心跳的状态库。
+    参数 source：数据来源标识。
     参数 interval_seconds：两轮开始时间之间的目标间隔秒数。
     参数 stop_event：收到退出信号后用于终止等待和主循环的事件。
     返回值：无。
     """
-    LOGGER.info("监控服务启动：poll_interval_seconds=%s", interval_seconds)
+    LOGGER.info("%s 监控服务启动：poll_interval_seconds=%s", source, interval_seconds)
     while not stop_event.is_set():
         started_at = time.monotonic()
         try:
-            pushed_count = service.run_cycle()
+            pushed_count = service.run_cycle(source)
             LOGGER.info("轮询周期成功结束：pushed_count=%s", pushed_count)
         except ExternalServiceError as exc:
-            LOGGER.error("外部服务调用失败，本轮将在下个周期重试：%s", exc)
+            LOGGER.error("%s 外部服务调用失败，将在下个周期重试：%s", source, exc)
         except Exception:
             LOGGER.exception("轮询周期发生未预期异常，本轮将在下个周期重试")
         finally:
-            state_store.touch_heartbeat()
+            state_store.touch_heartbeat(source)
 
         elapsed_seconds = time.monotonic() - started_at
         wait_seconds = max(1.0, interval_seconds - elapsed_seconds)
@@ -89,17 +93,22 @@ def run_healthcheck(settings: Settings) -> int:
     返回值：健康返回 0，不健康返回 1。
     """
     state_store = StateStore(settings.state_db_path)
-    heartbeat_age = state_store.heartbeat_age_seconds()
-    maximum_age = max(180, settings.poll_interval_seconds * 3)
-    if heartbeat_age is None or heartbeat_age > maximum_age:
-        LOGGER.error(
-            "健康检查失败：heartbeat_age=%s, maximum_age=%s",
-            heartbeat_age,
-            maximum_age,
-        )
-        return 1
-    LOGGER.info("健康检查通过：heartbeat_age=%.1f", heartbeat_age)
+    for source, interval in schedules(settings).items():
+        age = state_store.heartbeat_age_seconds(source)
+        if age is None or age > max(180, interval * 3):
+            LOGGER.error("%s 心跳异常：%s", source, age)
+            return 1
     return 0
+
+
+def schedules(settings):
+    """获取各启用来源的轮询间隔。"""
+    result = {}
+    if settings.x_enabled:
+        result["x"] = settings.poll_interval_seconds
+    if settings.did_enabled:
+        result["did"] = settings.did_interval
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -124,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = _build_parser().parse_args(argv)
     try:
-        settings = Settings.from_env()
+        settings = Settings.load()
     except ConfigError as exc:
         logging.basicConfig(level=logging.ERROR)
         LOGGER.error("配置加载失败：%s", exc)
@@ -134,24 +143,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.healthcheck:
         return run_healthcheck(settings)
     if args.test_feishu:
-        try:
-            FeishuClient(settings).send_card(build_test_card(settings))
-            LOGGER.info("飞书连接测试完成")
-            return 0
-        except ExternalServiceError as exc:
-            LOGGER.error("飞书连接测试失败：%s", exc)
-            return 1
+        status = 0
+        for name, config in destinations(settings).items():
+            try:
+                FeishuClient(config).send_card(build_test_card(config))
+            except ExternalServiceError as exc:
+                LOGGER.error("%s 连接测试失败：%s", name, exc)
+                status = 1
+        return status
 
-    service, state_store = build_service(settings)
+    jobs = schedules(settings)
     if args.once:
-        try:
-            pushed_count = service.run_cycle()
-            state_store.touch_heartbeat()
-            LOGGER.info("单轮执行完成：pushed_count=%s", pushed_count)
-            return 0
-        except (ExternalServiceError, ValueError) as exc:
-            LOGGER.error("单轮执行失败：%s", exc)
-            return 1
+        status = 0
+        for source in jobs:
+            service, store = build_service(settings)
+            try:
+                service.run_cycle(source)
+                store.touch_heartbeat(source)
+            except (ExternalServiceError, ValueError) as exc:
+                LOGGER.error("%s 单轮执行失败：%s", source, exc)
+                status = 1
+        return status
 
     stop_event = threading.Event()
 
@@ -162,7 +174,18 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-    run_forever(service, state_store, settings.poll_interval_seconds, stop_event)
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = []
+        for source, interval in jobs.items():
+            service, store = build_service(settings)
+            futures.append(
+                pool.submit(run_forever, service, store, source, interval, stop_event)
+            )
+        try:
+            for task in as_completed(futures):
+                task.result()
+        finally:
+            stop_event.set()
     return 0
 
 
