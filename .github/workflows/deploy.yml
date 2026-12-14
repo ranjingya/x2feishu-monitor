@@ -1,0 +1,34 @@
+name: Deploy
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+concurrency: production
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 部署到服务器
+        shell: bash
+        env:
+          HOST: ${{ secrets.SSH_HOST }}
+          PORT: ${{ secrets.SSH_PORT || '22' }}
+          USERNAME: ${{ secrets.SSH_USER }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DIR: ${{ vars.DEPLOY_PATH }}
+        run: |
+          [[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          git archive HEAD Dockerfile compose.yaml pyproject.toml uv.lock README.md src |
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/deploy -p "$PORT" "$USERNAME@$HOST" \
+              "cd '$DIR' && test -f .env && test -f config.toml && tar xf - && docker compose up -d --build --wait"
