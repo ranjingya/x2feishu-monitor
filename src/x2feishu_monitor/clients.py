@@ -137,7 +137,7 @@ class XClient:
             meta = payload.get("meta") or {}
             next_token_raw = meta.get("next_token") if isinstance(meta, dict) else None
             next_token = str(next_token_raw) if next_token_raw else None
-            LOGGER.info(
+            LOGGER.debug(
                 "完成 X 帖子分页读取：page=%s, count=%s, has_next=%s",
                 page_number,
                 len(raw_posts),
@@ -152,14 +152,14 @@ class XClient:
                         "本轮新增帖子超过最大分页数，为防止漏帖已停止推进游标；"
                         "请提高 X_MAX_PAGES_PER_POLL"
                     )
-                LOGGER.info("已按要求只读取最新分页，忽略历史分页令牌")
+                LOGGER.debug("已按要求只读取最新分页，忽略历史分页令牌")
 
         return list(posts_by_id.values())
 
     def _request_page(self, params: dict[str, str | int]) -> dict[str, Any]:
         """请求一页 X 帖子数据。"""
         url = f"{X_API_BASE_URL}/users/{self.settings.x_user_id}/tweets"
-        LOGGER.info("开始请求 X API 用户帖子")
+        LOGGER.debug("开始请求 X API 用户帖子")
         try:
             response = self.session.get(
                 url,
@@ -167,7 +167,9 @@ class XClient:
                 timeout=self.settings.request_timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise ExternalServiceError(f"请求 X API 失败：{exc}") from exc
+            raise ExternalServiceError(
+                f"请求 X API 失败：{type(exc).__name__}"
+            ) from exc
 
         if response.status_code == 402:
             raise ExternalServiceError("X API Credits 已用尽或账户无法计费（HTTP 402）")
@@ -186,7 +188,7 @@ class XClient:
         if payload.get("errors") and not payload.get("data"):
             raise ExternalServiceError("X API 返回错误且无可用推文")
         if payload.get("errors"):
-            LOGGER.warning("X API 返回部分错误：%s", payload["errors"])
+            LOGGER.warning("X API 返回部分错误，已保留可用推文")
         return payload
 
 
@@ -222,7 +224,7 @@ class FeishuClient:
         参数 payload：符合飞书机器人格式的完整消息对象。
         返回值：无；发送失败时抛出 ExternalServiceError。
         """
-        LOGGER.info("开始向飞书推送消息")
+        LOGGER.debug("开始向飞书推送消息")
         try:
             response = self.session.post(
                 self.settings.feishu_webhook_url,
@@ -248,11 +250,8 @@ class FeishuClient:
 
         code = payload.get("code", payload.get("StatusCode"))
         if code != 0:
-            message = payload.get("msg", payload.get("StatusMessage", "未知错误"))
-            raise ExternalServiceError(
-                f"飞书 Webhook 发送失败：code={code}, message={message}"
-            )
-        LOGGER.info("飞书消息推送成功")
+            raise ExternalServiceError(f"飞书 Webhook 发送失败：code={code}")
+        LOGGER.debug("飞书消息推送成功")
 
 
 class DidClient:
@@ -295,7 +294,7 @@ class DidClient:
 
     def page(self, number, kind):
         """按类型查询一页记录。"""
-        LOGGER.info("读取 Did %s 第 %d 页", kind, number)
+        LOGGER.debug("读取 Did %s 第 %d 页", kind, number)
         data = self._request("/records", {"page": number, "pageSize": 10, "kind": kind})
         if not isinstance(data.get("items"), list) or not isinstance(
             data.get("hasNext"), bool

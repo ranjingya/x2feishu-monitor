@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import groupby
 from typing import Any
 
 from .cards import build_post_card, build_reset_card, local_time, md, plain, split_card
@@ -77,6 +78,7 @@ class MonitorService:
         参数 translation_client：可选的帖子翻译客户端。
         返回值：无。
         """
+        self.deferred = False
         self.settings = settings
         self.x_client = x_client
         self.targets = destinations(settings)
@@ -104,7 +106,7 @@ class MonitorService:
             raise
         if self.state_store.get("x:failures"):
             self.state_store.delete("x:failures")
-            LOGGER.info("X 接口恢复正常，连续失败次数已清零")
+            LOGGER.debug("X 接口恢复正常，连续失败次数已清零")
         return posts
 
     def _record_failure(self, target, error):
@@ -122,13 +124,13 @@ class MonitorService:
         failures.append(now)
         failures = failures[-X_FAILURE_LIMIT:]
         store.set("x:failures", json.dumps(failures))
-        LOGGER.warning("X 最近一小时连续获取失败 %d 次", len(failures))
+        LOGGER.debug("X 最近一小时连续获取失败 %d 次", len(failures))
         if len(failures) < X_FAILURE_LIMIT:
             return
         stamp = local_time(datetime.fromtimestamp(now, UTC).isoformat(), self.settings)
         day = stamp[:10]
         if store.get("x:alert_day") == day:
-            LOGGER.info("本日已生成 X 告警，跳过重复通知")
+            LOGGER.debug("本日已生成 X 告警，跳过重复通知")
             return
         reason = (
             str(error)
@@ -149,7 +151,7 @@ class MonitorService:
             ],
         }
         store.enqueue("x-alert", day, {target.name: [card]}, {"x:alert_day": day})
-        LOGGER.warning("已生成 X 接口告警，日期=%s", day)
+        LOGGER.debug("已生成 X 接口告警，日期=%s", day)
 
     def _deliver_alert(self):
         """独立投递当日告警，避免普通消息积压影响告警。"""
@@ -183,7 +185,7 @@ class MonitorService:
         if self.state_store.get("initialized") == "1":
             return
 
-        LOGGER.info("开始初始化监控基线")
+        LOGGER.debug("开始初始化监控基线")
         baseline_id = self.settings.initial_since_id
         if baseline_id is None:
             latest_posts = self._fetch_x(
@@ -197,11 +199,8 @@ class MonitorService:
 
         if baseline_id:
             self.state_store.set("last_seen_id", baseline_id)
-            LOGGER.info("监控基线已保存：post_id=%s", baseline_id)
-        else:
-            LOGGER.info("目标用户暂无帖子，后续出现的首批帖子将正常推送")
         self.state_store.set("initialized", "1")
-        LOGGER.info("监控基线初始化完成")
+        LOGGER.info("X 已建立基线，最新推文=%s", baseline_id or "暂无")
 
     def _queue(self, source, event, item, progress):
         """构建并保存每个机器人的待发卡片。
@@ -238,7 +237,7 @@ class MonitorService:
         self.state_store.enqueue(source, event, cards, progress)
         if is_x:
             self.state_store.delete("translation:" + event)
-        LOGGER.info("已入队：%s %s，机器人数量=%d", source, event, len(cards))
+        LOGGER.debug("已入队：%s %s，机器人数量=%d", source, event, len(cards))
 
     def _deliver(self, source, name):
         """按顺序投递一个机器人待发的卡片。
@@ -246,15 +245,20 @@ class MonitorService:
         功能说明：单张确认，失败保留队列并等待下个周期。
         参数 source：来源标识。
         参数 name：机器人名称。
-        返回值：成功推送的事件集合。
+        返回值：完整送达的事件列表和失败原因。
         """
-        sent = set()
-        for seq, event, raw in self.state_store.pending(source, name):
-            self.clients[name].send_card(json.loads(raw))
-            self.state_store.acknowledge(seq)
-            sent.add(event)
-            LOGGER.info("投递成功：%s %s 机器人=%s", source, event, name)
-        return sent
+        sent = []
+        rows = self.state_store.pending(source, name)
+        for event, pages in groupby(rows, key=lambda row: row[1]):
+            for seq, _, raw in pages:
+                try:
+                    self.clients[name].send_card(json.loads(raw))
+                except ExternalServiceError as exc:
+                    return sent, f"{name} 事件={event}，{exc}"
+                self.state_store.acknowledge(seq)
+                LOGGER.debug("%s 卡片已确认，队列编号=%s 机器人=%s", source, seq, name)
+            sent.append(event)
+        return sent, None
 
     def run_cycle(self, source="x"):
         """独立执行一个来源的一轮采集和投递。
@@ -263,14 +267,17 @@ class MonitorService:
         参数 source：x 或 did。
         返回值：本轮送达的不同事件数。
         """
-        LOGGER.info("开始轮询 %s", source)
+        LOGGER.debug("开始轮询 %s", source)
+        self.deferred = False
         failed = []
-        sent = set()
+        delivered = {}
+        collected = False
         try:
             if source == "x":
                 self._poll_x()
             else:
                 self._poll_did()
+            collected = True
         finally:
             if source == "x":
                 self._deliver_alert()
@@ -280,17 +287,29 @@ class MonitorService:
                     for name in self.targets
                 }
                 for name, task in tasks.items():
-                    try:
-                        sent.update(task.result())
-                    except ExternalServiceError as exc:
-                        failed.append(name)
-                        LOGGER.warning(
-                            "机器人 %s 投递失败，保留待发消息：%s", name, exc
-                        )
+                    events, error = task.result()
+                    for event in events:
+                        delivered.setdefault(event, []).append(name)
+                    if error:
+                        failed.append(error)
+            for event, names in delivered.items():
+                LOGGER.info(
+                    "%s 事件=%s 已送达 %d 个机器人：%s",
+                    source.upper(),
+                    event,
+                    len(names),
+                    "、".join(names),
+                )
+            if failed and not collected:
+                LOGGER.warning(
+                    "%s 飞书投递失败，保留队列待重试：%s",
+                    source.upper(),
+                    "；".join(failed),
+                )
         if failed:
-            raise ExternalServiceError("投递失败：" + ",".join(failed))
-        LOGGER.info("%s 轮询完成，已发送事件数=%d", source, len(sent))
-        return len(sent)
+            raise ExternalServiceError("飞书投递失败，已保留队列：" + "；".join(failed))
+        LOGGER.debug("%s 轮询完成，送达事件数=%d", source, len(delivered))
+        return len(delivered)
 
     def _poll_x(self):
         """采集 X 推文。
@@ -318,7 +337,8 @@ class MonitorService:
         """
         store = self.state_store
         if float(store.get("did:retry") or 0) > time.time():
-            LOGGER.warning("Did 尚在限流等待期")
+            self.deferred = True
+            LOGGER.debug("Did 尚在限流等待期")
             return
         try:
             self._sync_did()

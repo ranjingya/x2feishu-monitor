@@ -203,7 +203,7 @@ def split_card(card, limit):
 
     if size(card) <= limit:
         return [card]
-    LOGGER.info("长卡片分段发送")
+    LOGGER.debug("长卡片分段发送")
     tail = (
         card["elements"][-2:]
         if card["elements"][-2]["tag"] == "note"

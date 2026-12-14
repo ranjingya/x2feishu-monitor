@@ -24,7 +24,9 @@ def configure_logging(level: str) -> None:
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.basicConfig(
         level=getattr(logging, level),
-        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=sys.stdout,
     )
 
 
@@ -66,23 +68,48 @@ def run_forever(
     参数 stop_event：收到退出信号后用于终止等待和主循环的事件。
     返回值：无。
     """
-    LOGGER.info("%s 监控服务启动：poll_interval_seconds=%s", source, interval_seconds)
+    label = source.upper()
+    report_at = time.monotonic() + 3600
+    rounds = failures = deferred = 0
+    previous_error = None
     while not stop_event.is_set():
         started_at = time.monotonic()
+        if started_at >= report_at:
+            LOGGER.info(
+                "%s 小时汇总 | 轮询 %d 次，失败 %d 次，限流跳过 %d 次",
+                label,
+                rounds - deferred,
+                failures,
+                deferred,
+            )
+            rounds = failures = deferred = 0
+            report_at = started_at + 3600
+        rounds += 1
         try:
-            pushed_count = service.run_cycle(source)
-            LOGGER.info("轮询周期成功结束：pushed_count=%s", pushed_count)
-        except ExternalServiceError as exc:
-            LOGGER.error("%s 外部服务调用失败，将在下个周期重试：%s", source, exc)
+            service.run_cycle(source)
+        except (ExternalServiceError, ValueError) as exc:
+            failures += 1
+            if str(exc) != previous_error:
+                LOGGER.warning("%s 本轮失败，后续自动重试：%s", label, exc)
+                previous_error = str(exc)
+            else:
+                LOGGER.debug("%s 持续失败：%s", label, exc)
         except Exception:
-            LOGGER.exception("轮询周期发生未预期异常，本轮将在下个周期重试")
+            failures += 1
+            LOGGER.exception("%s 轮询异常，下轮重试", label)
+        else:
+            if service.deferred:
+                deferred += 1
+            elif previous_error is not None:
+                LOGGER.info("%s 轮询恢复正常", label)
+                previous_error = None
         finally:
             state_store.touch_heartbeat(source)
 
         elapsed_seconds = time.monotonic() - started_at
         wait_seconds = max(1.0, interval_seconds - elapsed_seconds)
         stop_event.wait(wait_seconds)
-    LOGGER.info("监控服务已停止")
+    LOGGER.debug("%s 轮询已停止", label)
 
 
 def run_healthcheck(settings: Settings) -> int:
@@ -147,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         for name, config in destinations(settings).items():
             try:
                 FeishuClient(config).send_card(build_test_card(config))
+                LOGGER.info("%s 连接测试成功", name)
             except ExternalServiceError as exc:
                 LOGGER.error("%s 连接测试失败：%s", name, exc)
                 status = 1
@@ -158,13 +186,21 @@ def main(argv: list[str] | None = None) -> int:
         for source in jobs:
             service, store = build_service(settings)
             try:
-                service.run_cycle(source)
+                count = service.run_cycle(source)
                 store.touch_heartbeat(source)
+                LOGGER.info("%s 单轮完成，送达事件数=%d", source.upper(), count)
             except (ExternalServiceError, ValueError) as exc:
                 LOGGER.error("%s 单轮执行失败：%s", source, exc)
                 status = 1
         return status
 
+    LOGGER.info(
+        "监控启动 | %s | 飞书机器人 %d 个",
+        "，".join(
+            f"{name.upper()} 每 {interval} 秒" for name, interval in jobs.items()
+        ),
+        len(settings.robots),
+    )
     stop_event = threading.Event()
 
     def handle_signal(signum: int, _frame: object) -> None:
@@ -186,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                 task.result()
         finally:
             stop_event.set()
+    LOGGER.info("监控已停止")
     return 0
 
 

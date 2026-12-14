@@ -61,7 +61,7 @@ class TranslationClient:
             ],
             "temperature": 0,
         }
-        LOGGER.info("开始翻译帖子正文")
+        LOGGER.debug("开始翻译帖子正文")
         try:
             response = self.session.post(
                 self.settings.translation_api_url,
@@ -69,21 +69,19 @@ class TranslationClient:
                 timeout=self.settings.translation_timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise TranslationError(f"请求翻译服务失败：{exc}") from exc
+            raise TranslationError(f"请求翻译服务失败：{type(exc).__name__}") from exc
 
         try:
             response.raise_for_status()
         except requests.RequestException as exc:
-            raise TranslationError(
-                f"翻译服务返回 HTTP {response.status_code}：{response.text[:500]}"
-            ) from exc
+            raise TranslationError(f"翻译服务返回 HTTP {response.status_code}") from exc
 
         try:
             response_payload = response.json()
         except ValueError as exc:
             raise TranslationError("翻译服务返回了非 JSON 数据") from exc
         translated_text = self._extract_text(response_payload)
-        LOGGER.info("帖子正文翻译完成")
+        LOGGER.debug("帖子正文翻译完成")
         return translated_text
 
     @staticmethod
