@@ -32,7 +32,7 @@ FEISHU_KEYWORD="X 更新"
 [feishu]
 message_max_length = 19000
 robots = [
-    "https://open.feishu.cn/open-apis/bot/v2/hook/机器人一",  # 群一
+    { webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/机器人一", x_alerts = true },  # 群一
     "https://open.feishu.cn/open-apis/bot/v2/hook/机器人二",  # 群二
 ]
 ```
@@ -40,6 +40,14 @@ robots = [
 加群时直接追加一行地址。各群共用 `FEISHU_KEYWORD`，需要独立关键词时，该行可写成 `{ webhook = "https://…", keyword = "群关键词" },`。关键词用于通知标题，请与飞书安全设置保持一致。
 
 队列按地址的摘要识别机器人，调整顺序或修改注释不影响进度。注释整行可暂停投递，恢复相同地址时继续发送待发消息。新地址只接收加入后采集的事件。更新后按下方命令重新创建容器。
+
+## X 接口告警
+
+在一个机器人的配置中设置 `x_alerts = true`，该群同时接收日常通知与红色故障卡片。普通 URL 只接收日常通知。未设置告警目标时关闭告警。
+
+首次建基线及日常轮询均按一次完整采集计数。最近滚动一小时内连续失败 10 次触发告警。单轮分页和内部重试只计一次，成功读取（含零条推文）即清零。翻译、飞书和 Did 异常分别处理。
+
+按 `display_utc_offset` 对应的自然日每天最多生成一条告警，默认北京时间。连续故障跨日时，次日仍满足条件的首轮失败会触发当天告警。SQLite 保存失败时间和通知进度。飞书发送失败时当天继续重试，过期消息自动跳过。
 
 ## Docker Compose 部署
 

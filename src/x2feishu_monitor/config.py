@@ -64,6 +64,7 @@ class Robot:
     name: str
     webhook: str
     keyword: str
+    x_alerts: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +303,10 @@ def _robots(bots: list, secrets: Mapping[str, str]) -> list[Robot]:
             if "keyword" in bot
             else _required(secrets, bot.get("keyword_env", "FEISHU_KEYWORD"))
         )
-        robots.append(Robot(name, url, keyword))
+        alerts = "x_alerts" in bot and _flag(bot, "x_alerts")
+        if alerts and any(r.x_alerts for r in robots):
+            raise ConfigError("仅允许一个机器人接收 X 异常告警")
+        robots.append(Robot(name, url, keyword, alerts))
     if not robots:
         raise ConfigError("需要至少一个启用的机器人")
     return robots

@@ -183,6 +183,8 @@ class XClient:
             raise ExternalServiceError("X API 返回了非 JSON 数据") from exc
         if not isinstance(payload, dict):
             raise ExternalServiceError("X API 返回的 JSON 顶层格式不正确")
+        if payload.get("errors") and not payload.get("data"):
+            raise ExternalServiceError("X API 返回错误且无可用推文")
         if payload.get("errors"):
             LOGGER.warning("X API 返回部分错误：%s", payload["errors"])
         return payload

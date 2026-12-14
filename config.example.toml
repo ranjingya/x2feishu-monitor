@@ -34,5 +34,6 @@ message_max_length = 19000
 
 # 每行一个 Webhook，末尾保留逗号。注释某一行即可停用该机器人。
 robots = [
-    # "https://open.feishu.cn/open-apis/bot/v2/hook/替换为你的机器人标识",
+    # { webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/告警群标识", x_alerts = true },
+    # "https://open.feishu.cn/open-apis/bot/v2/hook/普通群标识",
 ]

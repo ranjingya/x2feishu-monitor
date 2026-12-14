@@ -7,15 +7,18 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
-from .cards import build_post_card, build_reset_card, split_card
+from .cards import build_post_card, build_reset_card, local_time, md, plain, split_card
 from .clients import DidClient, DidLimit, ExternalServiceError, FeishuClient, XClient
 from .config import Settings
 from .state import StateStore
 from .translation import TranslationClient, TranslationError
 
 LOGGER = logging.getLogger(__name__)
+X_FAILURE_LIMIT = 10
+X_FAILURE_WINDOW = 3600
 
 
 def destinations(settings):
@@ -85,6 +88,91 @@ class MonitorService:
         self.state_store = state_store
         self.translation_client = translation_client
 
+    def _fetch_x(self, **kwargs):
+        """读取 X 并跟踪整轮结果。
+
+        功能说明：分页和 HTTP 重试合计一次，成功空响应也重置计数。
+        参数 kwargs：传给 X 客户端的游标和分页选项。
+        返回值：完整推文列表，失败时向上抛出采集异常。
+        """
+        target = next((r for r in self.settings.robots if r.x_alerts), None)
+        try:
+            posts = self.x_client.fetch_posts(**kwargs)
+        except (ExternalServiceError, ValueError) as exc:
+            if target:
+                self._record_failure(target, exc)
+            raise
+        if self.state_store.get("x:failures"):
+            self.state_store.delete("x:failures")
+            LOGGER.info("X 接口恢复正常，连续失败次数已清零")
+        return posts
+
+    def _record_failure(self, target, error):
+        """按滚动窗口判定是否告警。
+
+        功能说明：保存最近一小时的连续失败时间，当天首次达到阈值时生成单群告警。
+        参数 target：指定的飞书告警机器人。
+        参数 error：本轮最终的 X 采集异常。
+        返回值：无。
+        """
+        now = time.time()
+        store = self.state_store
+        timestamps = json.loads(store.get("x:failures") or "[]")
+        failures = [t for t in timestamps if 0 <= now - t <= X_FAILURE_WINDOW]
+        failures.append(now)
+        failures = failures[-X_FAILURE_LIMIT:]
+        store.set("x:failures", json.dumps(failures))
+        LOGGER.warning("X 最近一小时连续获取失败 %d 次", len(failures))
+        if len(failures) < X_FAILURE_LIMIT:
+            return
+        stamp = local_time(datetime.fromtimestamp(now, UTC).isoformat(), self.settings)
+        day = stamp[:10]
+        if store.get("x:alert_day") == day:
+            LOGGER.info("本日已生成 X 告警，跳过重复通知")
+            return
+        reason = (
+            str(error)
+            if isinstance(error, ExternalServiceError)
+            and str(error).startswith(("X API 返回 HTTP ", "X API Credits"))
+            else "请求失败或接口响应异常"
+        )
+        card = {
+            "header": {
+                "template": "red",
+                "title": plain(f"【{target.keyword}】X 接口连续获取失败"),
+            },
+            "elements": [
+                md(
+                    f"**@{self.settings.x_username} 最近一小时内连续 {X_FAILURE_LIMIT} 次获取失败**\n"
+                    f"最近一次失败时间：{stamp}\n{reason}\n请检查 X 接口状态、账户余额和服务日志。"
+                )
+            ],
+        }
+        store.enqueue("x-alert", day, {target.name: [card]}, {"x:alert_day": day})
+        LOGGER.warning("已生成 X 接口告警，日期=%s", day)
+
+    def _deliver_alert(self):
+        """独立投递当日告警，避免普通消息积压影响告警。"""
+        for robot in self.settings.robots:
+            if not robot.x_alerts:
+                continue
+            for seq, day, raw in self.state_store.pending("x-alert", robot.name):
+                today = local_time(
+                    datetime.fromtimestamp(time.time(), UTC).isoformat(),
+                    self.settings,
+                    "%Y-%m-%d",
+                )
+                if day != today:
+                    LOGGER.info("跳过过期 X 告警：%s", day)
+                else:
+                    try:
+                        self.clients[robot.name].send_card(json.loads(raw))
+                    except ExternalServiceError as exc:
+                        LOGGER.warning("X 告警投递失败，下轮重试：%s", exc)
+                        return
+                    LOGGER.info("X 告警已发送：%s", day)
+                self.state_store.acknowledge(seq)
+
     def initialize(self) -> None:
         """建立首次运行基线。
 
@@ -98,7 +186,7 @@ class MonitorService:
         LOGGER.info("开始初始化监控基线")
         baseline_id = self.settings.initial_since_id
         if baseline_id is None:
-            latest_posts = self.x_client.fetch_posts(
+            latest_posts = self._fetch_x(
                 since_id=None,
                 max_pages=1,
                 max_results=5,
@@ -184,6 +272,8 @@ class MonitorService:
             else:
                 self._poll_did()
         finally:
+            if source == "x":
+                self._deliver_alert()
             with ThreadPoolExecutor(max_workers=len(self.targets)) as pool:
                 tasks = {
                     name: pool.submit(self._deliver, source, name)
@@ -213,9 +303,7 @@ class MonitorService:
             self.initialize()
             return
         last = self.state_store.get("last_seen_id")
-        for post in sorted(
-            self.x_client.fetch_posts(since_id=last), key=lambda p: int(p.id)
-        ):
+        for post in sorted(self._fetch_x(since_id=last), key=lambda p: int(p.id)):
             if last and int(post.id) <= int(last):
                 continue
             self._queue("x", post.id, post, {"last_seen_id": post.id})
