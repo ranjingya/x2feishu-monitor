@@ -16,7 +16,7 @@ X 默认监控 Tibo，排除回复与纯转发。设置 `include_replies` 或 `i
 
 ## 配置
 
-首次部署时，复制 [config.example.toml](config.example.toml) 为 `config.toml`，复制 [.env.example](.env.example) 为 `.env`。两个本地文件都含敏感信息，Git 和 Docker 构建上下文均忽略它们。换机器部署时单独安全传输这两个文件。
+首次部署时，复制 [config.example.toml](config.example.toml) 为 `config.toml`，复制 [.env.example](.env.example) 为 `.env`。两个本地文件都含敏感信息，Git 忽略这两个文件。Dockerfile 只复制构建依赖和包内 Python 源码，运行镜像只从构建阶段复制已安装的虚拟环境。使用受信任的本地构建器，配置文件在运行时加载。换机器部署时单独安全传输这两个文件。
 
 `.env` 保存 X 和翻译服务的密钥，以及默认飞书安全关键词。含空格的值请加双引号。
 
