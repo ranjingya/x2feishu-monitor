@@ -7,7 +7,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -100,6 +100,8 @@ class Settings:
     did_url: str = ""
     did_interval: int = 90
     reconcile_interval: int = 900
+    image_app_id: str = ""
+    image_app_secret: str = field(default="", repr=False)
 
     @classmethod
     def load(
@@ -148,6 +150,8 @@ class Settings:
             return replace(
                 cls.from_env(values, x_enabled=x_enabled),
                 robots=tuple(robots),
+                image_app_id=secrets.get("FEISHU_APP_ID_A", "").strip(),
+                image_app_secret=secrets.get("FEISHU_APP_SECRET_A", "").strip(),
                 display_name=x.get("display_name", "").strip(),
                 x_enabled=x_enabled,
                 did_enabled=did_enabled,

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 
 def _extract_post_text(payload: Mapping[str, Any]) -> str:
@@ -28,12 +29,15 @@ class Post:
     reply_to_username: str | None = None
     reply_to_name: str | None = None
 
+    image_urls: tuple[str, ...] = ()
+
     @classmethod
     def from_api(
         cls,
         payload: Mapping[str, Any],
         included_posts: Mapping[str, Mapping[str, Any]] | None = None,
         included_users: Mapping[str, Mapping[str, Any]] | None = None,
+        media: Mapping[str, str] | None = None,
     ) -> Post:
         """将 X API 数据转换为帖子模型。
 
@@ -41,6 +45,7 @@ class Post:
         参数 payload：X API 返回的单条帖子对象。
         参数 included_posts：按 ID 索引的扩展帖子对象。
         参数 included_users：按 ID 索引的扩展用户对象。
+        参数 media：本页媒体编号与图片或封面地址的映射。
         返回值：规范化后的 Post 对象。
         """
         post_id = str(payload.get("id", "")).strip()
@@ -90,7 +95,19 @@ class Post:
                 reply_to_username = str(raw_username).strip() if raw_username else None
                 reply_to_name = str(raw_name).strip() if raw_name else None
 
+        attachments = payload.get("attachments")
+        keys = (
+            attachments.get("media_keys") if isinstance(attachments, Mapping) else None
+        )
+        urls = ()
+        if media and isinstance(keys, list):
+            urls = tuple(
+                dict.fromkeys(
+                    media[k] for k in keys if isinstance(k, str) and k in media
+                )
+            )
         return cls(
+            image_urls=urls,
             id=post_id,
             text=text,
             created_at=created_at,

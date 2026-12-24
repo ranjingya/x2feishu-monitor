@@ -14,6 +14,7 @@ from typing import Any
 from .cards import build_post_card, build_reset_card, local_time, md, plain, split_card
 from .clients import DidClient, DidLimit, ExternalServiceError, FeishuClient, XClient
 from .config import Settings
+from .images import ImageUploader
 from .state import StateStore
 from .translation import TranslationClient, TranslationError
 
@@ -87,6 +88,11 @@ class MonitorService:
             for i, (name, config) in enumerate(self.targets.items())
         }
         self.did = did_client or DidClient(settings)
+        self.images = (
+            ImageUploader(settings)
+            if settings.image_app_id and settings.image_app_secret
+            else None
+        )
         self.state_store = state_store
         self.translation_client = translation_client
 
@@ -233,9 +239,15 @@ class MonitorService:
                     self.settings.translation_model,
                     exc,
                 )
+        options = {}
+        if is_x and item.image_urls:
+            if self.images:
+                options["image_keys"] = self.images.upload_all(event, item.image_urls)
+            else:
+                LOGGER.warning("X 事件=%s 未配置飞书应用 A，发送文字卡片", event)
         cards = {
             name: split_card(
-                build(item, config, translation, failed),
+                build(item, config, translation, failed, **options),
                 config.feishu_message_max_length,
             )
             for name, config in self.targets.items()

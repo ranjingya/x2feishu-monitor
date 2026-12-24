@@ -1,6 +1,6 @@
 [project]
 name = "x2feishu-monitor"
-version = "0.1.0"
+version = "0.1.1"
 description = "轮询 X 用户新帖子并推送到飞书群机器人"
 readme = "README.md"
 requires-python = ">=3.13"

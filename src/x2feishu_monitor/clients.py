@@ -52,7 +52,7 @@ class XClient:
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {settings.x_bearer_token}",
-                "User-Agent": "x2feishu-monitor/0.1",
+                "User-Agent": "x2feishu-monitor/0.1.1",
             }
         )
 
@@ -80,16 +80,18 @@ class XClient:
         posts_by_id: dict[str, Post] = {}
 
         for page_number in range(1, page_limit + 1):
-            tweet_fields = ["created_at", "author_id", "note_tweet"]
+            tweet_fields = ["created_at", "author_id", "note_tweet", "attachments"]
             if self.settings.include_replies:
                 tweet_fields.extend(["referenced_tweets", "in_reply_to_user_id"])
             params: dict[str, str | int] = {
                 "max_results": page_size,
+                "expansions": "attachments.media_keys",
+                "media.fields": "media_key,type,url,preview_image_url",
                 "tweet.fields": ",".join(tweet_fields),
             }
             if self.settings.include_replies:
                 params["expansions"] = (
-                    "referenced_tweets.id,"
+                    "attachments.media_keys,referenced_tweets.id,"
                     "referenced_tweets.id.author_id,"
                     "in_reply_to_user_id"
                 )
@@ -119,7 +121,19 @@ class XClient:
             included_posts: dict[str, dict[str, Any]] = {}
             included_users: dict[str, dict[str, Any]] = {}
             includes = payload.get("includes") or {}
+            media = {}
             if isinstance(includes, dict):
+                entries = includes.get("media")
+                for entry in entries if isinstance(entries, list) else ():
+                    if not isinstance(entry, dict):
+                        continue
+                    kind = entry.get("type")
+                    if kind not in ("photo", "video", "animated_gif"):
+                        continue
+                    key = entry.get("media_key")
+                    url = entry.get("url" if kind == "photo" else "preview_image_url")
+                    if isinstance(key, str) and isinstance(url, str) and url:
+                        media[key] = url
                 for included_post in includes.get("tweets") or []:
                     if not isinstance(included_post, dict):
                         continue
@@ -137,7 +151,7 @@ class XClient:
                 if not isinstance(raw_post, dict):
                     LOGGER.warning("忽略格式异常的帖子数据")
                     continue
-                post = Post.from_api(raw_post, included_posts, included_users)
+                post = Post.from_api(raw_post, included_posts, included_users, media)
                 posts_by_id[post.id] = post
 
             meta = payload.get("meta") or {}
@@ -219,7 +233,7 @@ class FeishuClient:
         """
         self.settings = settings
         self.session = session or requests.Session()
-        self.session.headers.update({"User-Agent": "x2feishu-monitor/0.1"})
+        self.session.headers.update({"User-Agent": "x2feishu-monitor/0.1.1"})
 
     def send_text(self, text: str) -> None:
         """向飞书群发送普通文本消息。"""

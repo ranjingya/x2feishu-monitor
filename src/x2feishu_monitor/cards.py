@@ -81,7 +81,11 @@ def body(text, translation, failed):
 
 
 def build_post_card(
-    post: Post, settings: Settings, translation=None, translation_failed=False
+    post: Post,
+    settings: Settings,
+    translation=None,
+    translation_failed=False,
+    image_keys=(),
 ):
     """生成日常动态或回复通知。
 
@@ -90,6 +94,7 @@ def build_post_card(
     参数 settings：目标机器人的配置。
     参数 translation：译文。
     参数 translation_failed：翻译是否失败。
+    参数 image_keys：按推文顺序排列的飞书图片标识。
     返回值：飞书卡片字典。
     """
     name = settings.display_name or "@" + settings.x_username
@@ -112,7 +117,17 @@ def build_post_card(
                 f"https://x.com/{post.reply_to_username or 'i/web'}/status/{post.reply_to_post_id}",
             )
         )
-    sections.extend(body(post.text, translation, translation_failed))
+    if post.text.strip() or translation or not image_keys:
+        sections.extend(body(post.text, translation, translation_failed))
+    for index, key in enumerate(image_keys, 1):
+        sections.append(
+            {
+                "tag": "img",
+                "img_key": key,
+                "mode": "fit_horizontal",
+                "alt": plain(f"推文配图 {index}"),
+            }
+        )
     stamp = local_time(post.created_at, settings)
     return make_card(
         settings, title, "blue", sections, stamp + " · x" if stamp else "", links
