@@ -52,7 +52,7 @@ class XClient:
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {settings.x_bearer_token}",
-                "User-Agent": "x2feishu-monitor/0.1.1",
+                "User-Agent": "x2feishu-monitor/0.1.2",
             }
         )
 
@@ -233,7 +233,7 @@ class FeishuClient:
         """
         self.settings = settings
         self.session = session or requests.Session()
-        self.session.headers.update({"User-Agent": "x2feishu-monitor/0.1.1"})
+        self.session.headers.update({"User-Agent": "x2feishu-monitor/0.1.2"})
 
     def send_text(self, text: str) -> None:
         """向飞书群发送普通文本消息。"""
