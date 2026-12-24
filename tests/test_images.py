@@ -170,6 +170,11 @@ class ImageTests(unittest.TestCase):
         svc.run_cycle()
         for client in (first, second):
             self.assertEqual(len(client.cards), 1)
+            image = next(e for e in client.cards[0]["elements"] if e["tag"] == "img")
+            self.assertEqual(image["alt"]["content"], "")
+            self.assertEqual(image["custom_width"], 280)
+            self.assertNotIn("mode", image)
+            self.assertTrue(image["preview"])
             self.assertEqual(
                 [
                     e["img_key"]

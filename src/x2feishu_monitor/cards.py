@@ -119,13 +119,14 @@ def build_post_card(
         )
     if post.text.strip() or translation or not image_keys:
         sections.extend(body(post.text, translation, translation_failed))
-    for index, key in enumerate(image_keys, 1):
+    for key in image_keys:
         sections.append(
             {
                 "tag": "img",
                 "img_key": key,
-                "mode": "fit_horizontal",
-                "alt": plain(f"推文配图 {index}"),
+                "custom_width": 280,
+                "preview": True,
+                "alt": plain(""),
             }
         )
     stamp = local_time(post.created_at, settings)
