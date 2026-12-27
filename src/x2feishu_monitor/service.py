@@ -21,6 +21,54 @@ from .translation import TranslationClient, TranslationError
 LOGGER = logging.getLogger(__name__)
 X_FAILURE_LIMIT = 10
 X_FAILURE_WINDOW = 3600
+DID_PAGE_LIMIT = 2
+DID_BATCH_LIMIT = 5
+DID_OVERLAP = 900
+DID_MAX_AGE = 7200
+
+
+def did_keys(record):
+    """按类型生成兼容旧库的信号键和来源推文键。"""
+    if (
+        not isinstance(record, dict)
+        or not record.get("id")
+        or record.get("kind") not in ("reset_scheduled", "reset_completed")
+    ):
+        raise ExternalServiceError("Did 事件字段异常")
+    kind = record["kind"]
+    signal = record.get("signalId") or record["id"]
+    post = (record.get("source") or {}).get("postId") or record["id"]
+    return f"did:{kind}:{signal}", f"did:post:{kind}:{post}"
+
+
+def did_timestamp(value):
+    """只接受带时区的接口时间。"""
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.timestamp() if stamp.tzinfo else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def did_event_time(record, now, cutoff):
+    """判断事件是否仍可通知。
+
+    参数 record：Did 记录。参数 now：当前时间戳。参数 cutoff：补查起点。
+    返回值：用于排序的时间戳，过期或时间异常时返回空值。
+    """
+    announced = record.get("announcedAt")
+    effective = record.get("effectiveAt")
+    if record["kind"] == "reset_scheduled":
+        deadline = effective or (record.get("scheduleWindow") or {}).get("endAt")
+        if deadline and (did_timestamp(deadline) or 0) <= now:
+            return None
+    elif not announced:
+        # 人工确认可能晚于实际生效时间。
+        cutoff = now - DID_MAX_AGE
+    stamp = did_timestamp(announced or effective or record.get("completedAt"))
+    if stamp is None or stamp < cutoff:
+        return None
+    return stamp
 
 
 def destinations(settings):
@@ -364,74 +412,103 @@ class MonitorService:
             store.set("did:retry", str(time.time() + exc.seconds))
             raise
 
-    def _sync_did(self):
-        """合并状态快照与分类历史。
+    def _did_history(self, kind, first, changes):
+        """有限翻页查找上次游标，丢失时仅建立新基线。
 
-        功能说明：首次只建基线，定期按分类游标补齐快照之间的短暂事件。
+        参数 kind：事件类型。参数 first：是否首次同步。参数 changes：待保存的游标及基线。
+        返回值：游标之前的增量记录列表。
+        """
+        cursor = "did:head:" + kind
+        previous = self.state_store.get(cursor)
+        rows = []
+        for page in range(1, DID_PAGE_LIMIT + 1):
+            items, more = self.did.page(page, kind)
+            for item in items:
+                key, post = did_keys(item)
+                if item["kind"] != kind:
+                    raise ExternalServiceError("Did 历史记录类型不符")
+                if not rows:
+                    changes[cursor] = key
+                if key == previous:
+                    if not self.state_store.get(post):
+                        changes[post] = "1"
+                    return rows
+                rows.append(item)
+            if first or not previous or not more or not items:
+                break
+        if first and not rows:
+            changes[cursor] = "empty"
+        if first or previous == "empty" or not rows:
+            return rows
+        LOGGER.warning(
+            "Did %s 游标丢失，重建基线，跳过 %d 条历史记录，原游标=%s",
+            kind,
+            len(rows),
+            previous,
+        )
+        for item in rows:
+            changes.update(dict.fromkeys(did_keys(item), "1"))
+        return []
+
+    def _sync_did(self):
+        """合并实时状态与有限时间内的历史增量，按类型和来源去重。
+
         参数：无。
         返回值：无。
         """
         store = self.state_store
         first = not store.get("did:initialized")
         now = time.time()
+        checked = float(store.get("did:checked") or 0)
+        cutoff = max(now - DID_MAX_AGE, checked - DID_OVERLAP)
         changes = {}
-        records = {}
-
-        def collect(r):
-            if (
-                not isinstance(r, dict)
-                or not r.get("id")
-                or r.get("kind") not in ("reset_scheduled", "reset_completed")
-            ):
-                raise ExternalServiceError("Did 事件字段异常")
-            identity = r.get("signalId") or r["id"]
-            key = f"did:{r['kind']}:{identity}"
-            records.setdefault(key, r)
-            return key
-
-        for r in self.did.status():
-            collect(r)
-        if (
-            first
-            or now - float(store.get("did:checked") or 0)
-            >= self.settings.reconcile_interval
-        ):
+        records = list(self.did.status())
+        if first or now - checked >= self.settings.reconcile_interval:
             for kind in ("reset_scheduled", "reset_completed"):
-                cursor = "did:head:" + kind
-                previous = store.get(cursor)
-                page = 1
-                while True:
-                    items, more = self.did.page(page, kind)
-                    keys = []
-                    for r in items:
-                        keys.append(collect(r))
-                        if keys[-1] == previous:
-                            break
-                    if page == 1 and keys:
-                        changes[cursor] = keys[0]
-                    if first or previous in keys or not more or not items:
-                        break
-                    page += 1
-                    if page > 100:
-                        raise ExternalServiceError("Did 分页超限")
+                records.extend(self._did_history(kind, first, changes))
             changes["did:checked"] = str(now)
-        if first:
-            changes.update(dict.fromkeys(records, "1"))
-            changes["did:initialized"] = "1"
-            LOGGER.info("Did 已建立基线，共 %d 条", len(records))
-        else:
 
-            def timestamp(pair):
-                r = pair[1]
-                return (
-                    r.get("announcedAt")
-                    or r.get("effectiveAt")
-                    or r.get("completedAt")
-                    or ""
+        pending = []
+        seen = set()
+        for record in records:
+            keys = did_keys(record)
+            unseen = [
+                k
+                for k in keys
+                if k not in changes and k not in seen and not store.get(k)
+            ]
+            if first or len(unseen) != len(keys):
+                seen.update(keys)
+                changes.update(dict.fromkeys(unseen, "1"))
+                continue
+            stamp = did_event_time(record, now, cutoff)
+            if stamp is None:
+                LOGGER.debug(
+                    "Did 跳过过期或时间异常事件=%s 公告=%s 生效=%s",
+                    keys[0],
+                    record.get("announcedAt"),
+                    record.get("effectiveAt"),
                 )
+                continue
+            seen.update(keys)
+            pending.append((stamp, keys, record))
 
-            for key, record in sorted(records.items(), key=timestamp):
-                if not store.get(key):
-                    self._queue("did", key, record, {key: "1"})
+        if first:
+            changes["did:initialized"] = "1"
+            LOGGER.info(
+                "Did 已建立基线，共 %d 条", len({did_keys(r)[0] for r in records})
+            )
+        elif len(pending) > DID_BATCH_LIMIT:
+            LOGGER.warning(
+                "Did 新增 %d 条超过上限 %d，仅记录基线，事件=%s",
+                len(pending),
+                DID_BATCH_LIMIT,
+                [keys[0] for _, keys, _ in pending],
+            )
+            for _, keys, _ in pending:
+                changes.update(dict.fromkeys(keys, "1"))
+        else:
+            for _, keys, record in sorted(pending, key=lambda row: row[0]):
+                self._queue("did", keys[0], record, dict.fromkeys(keys, "1"))
         if changes:
             store.enqueue("did", "", {}, changes)

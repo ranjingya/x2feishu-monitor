@@ -1,9 +1,11 @@
 """双数据源、卡片及多机器人投递测试。"""
 
 import tempfile
+import time
 import unittest
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tests.test_monitor import (
     FakeFeishuClient,
@@ -100,7 +102,11 @@ class DualTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             Settings.load(self.path, self.env)
 
-    def test_did(self):
+    @patch(
+        "x2feishu_monitor.service.time.time",
+        return_value=datetime.fromisoformat("2026-12-12T04:10:00Z").timestamp(),
+    )
+    def test_did(self, clock):
         """预告与完成各发一次，跨页按时间排序，同一信号更换来源不再推送。"""
         old = record(1)
         pending = record(2, "reset_scheduled")
@@ -126,6 +132,98 @@ class DualTests(unittest.TestCase):
         )
         self.assertIn("完整译文", str(self.bot.cards[0]))
         self.assertIsNone(self.store.get("last_seen_id"))
+
+    def did_service(self):
+        """固定测试时间并建立初始游标。"""
+        now = datetime.fromisoformat("2026-12-12T04:10:00Z").timestamp()
+        clock = patch("x2feishu_monitor.service.time.time", return_value=now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.did.status.return_value = []
+        self.did.page.side_effect = [([], False), ([record(1)], False)]
+        service = MonitorService(
+            self.settings, FakeXClient([]), self.bot, self.store, self.trans, self.did
+        )
+        service.run_cycle("did")
+        self.store.set("did:checked", str(now - 901))
+        self.did.page.reset_mock(side_effect=True)
+        return service
+
+    def test_missing_cursor(self):
+        """游标被删除时限制翻页并更新基线，下一次新事件正常发送。"""
+        service = self.did_service()
+        self.did.page.side_effect = [
+            ([], False),
+            ([record(4)], True),
+            ([record(3)], True),
+        ]
+        self.assertEqual(service.run_cycle("did"), 0)
+        self.assertEqual(
+            self.store.get("did:head:reset_completed"), "did:reset_completed:s4"
+        )
+        self.did.status.return_value = [record(4), record(5)]
+        self.assertEqual(service.run_cycle("did"), 1)
+
+    def test_stale_and_delayed(self):
+        """过滤历史、过期预告及缺失时间，保留延迟确认的人工完成记录。"""
+        service = self.did_service()
+        old = dict(record(2), announcedAt="2026-12-11T00:00:00Z")
+        expired = dict(
+            record(3, "reset_scheduled"),
+            scheduleWindow={"endAt": "2026-12-12T04:00:00Z"},
+        )
+        delayed = dict(record(4), announcedAt=None, effectiveAt="2026-12-12T02:40:00Z")
+        self.did.status.return_value = [
+            expired,
+            delayed,
+            dict(record(5), announcedAt=None),
+        ]
+        self.did.page.side_effect = [([], False), ([old, record(1)], False)]
+        self.assertEqual(service.run_cycle("did"), 1)
+        self.assertTrue(self.store.get("did:reset_completed:s4"))
+
+    def test_missing_saved_cursor(self):
+        """已初始化但本地游标缺失时仅保存基线。"""
+        service = self.did_service()
+        self.store.delete("did:head:reset_completed")
+        self.did.page.side_effect = [([], False), ([record(2)], True)]
+        self.assertEqual(service.run_cycle("did"), 0)
+        self.assertTrue(self.store.get("did:reset_completed:s2"))
+
+    def test_recent_history(self):
+        """补查保留重叠窗口内的事件并过滤已过期的明确预告。"""
+        service = self.did_service()
+        self.did.status.return_value = [
+            dict(record(4, "reset_scheduled"), effectiveAt="2026-12-12T04:09:59Z")
+        ]
+        recent = dict(record(2), announcedAt="2026-12-12T03:50:00Z")
+        older = dict(record(3), announcedAt="2026-12-12T03:30:00Z")
+        self.did.page.side_effect = [([], False), ([recent, older, record(1)], False)]
+        self.assertEqual(service.run_cycle("did"), 1)
+        self.assertTrue(self.store.get("did:reset_completed:s2"))
+
+    def test_post_identity(self):
+        """同一推文更换信号仍去重，预告与完成分别投递。"""
+        service = self.did_service()
+        self.store.set("did:checked", str(time.time()))
+        self.did.status.return_value = [
+            dict(record(2), source={"postId": "88"}),
+            dict(record(3), source={"postId": "88"}),
+            dict(record(4, "reset_scheduled"), source={"postId": "88"}),
+        ]
+        self.assertEqual(service.run_cycle("did"), 2)
+        self.did.status.return_value = [dict(record(5), source={"postId": "88"})]
+        self.assertEqual(service.run_cycle("did"), 0)
+
+    def test_batch_guard(self):
+        """异常批次整批跳过，后续轮询不重放。"""
+        service = self.did_service()
+        rows = [record(i) for i in range(7, 1, -1)]
+        self.did.page.side_effect = [([], False), (rows + [record(1)], False)]
+        with self.assertLogs("x2feishu_monitor.service", level="WARNING"):
+            self.assertEqual(service.run_cycle("did"), 0)
+        self.did.status.return_value = rows[:1]
+        self.assertEqual(service.run_cycle("did"), 0)
 
     def test_did_limit(self):
         self.did.status.side_effect = DidLimit(300)
